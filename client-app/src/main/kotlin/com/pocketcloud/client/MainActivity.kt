@@ -83,14 +83,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val nearbyWifiPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            viewModel.rescanNetwork()
-        }
-    }
-
     private val legacyWriteStorageLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -110,14 +102,6 @@ class MainActivity : ComponentActivity() {
 
         intent?.data?.toString()?.let { deepLink ->
             viewModel.handleIncomingLink(deepLink, isInitialIntent = true)
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                nearbyWifiPermissionLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES)
-            }
         }
 
         setContent {

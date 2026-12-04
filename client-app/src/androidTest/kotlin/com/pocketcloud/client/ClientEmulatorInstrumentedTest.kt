@@ -195,7 +195,7 @@ class ClientEmulatorInstrumentedTest {
             try {
                 val tunnelClient = CloudApiClient(resolved.httpBaseUrl, pin, context)
                 val info = tunnelClient.getServerInfo()
-                assertEquals("EmulatorCloudHost", info.deviceName)
+                assertEquals("EmulatorHost", info.deviceName)
 
                 val cached = tunnelClient.downloadToCache(
                     context,
