@@ -1,6 +1,5 @@
 package com.pocketcloud.client
 
-import android.content.Intent
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -66,11 +65,14 @@ class TwoAppCrossProcessEmulatorTest {
     @Test
     fun realServerAppAndClientAppDiscoverAndConnectEndToEnd() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val context = instrumentation.targetContext
         val device = UiDevice.getInstance(instrumentation)
 
-        val serverLaunchIntent = context.packageManager.getLaunchIntentForPackage(serverPkg)
-            ?: return
+        // Verify server-app APK is genuinely installed on the emulator (never silently skip!)
+        val pkgCheck = device.executeShellCommand("pm path $serverPkg").trim()
+        assertTrue(
+            "com.pocketcloud.server APK must be installed before running 2-App E2E test! pm path=$pkgCheck",
+            pkgCheck.contains("package:")
+        )
 
         // Pre-grant runtime permissions so OS dialogs don't block UI automation
         device.executeShellCommand("pm grant $serverPkg android.permission.POST_NOTIFICATIONS")
@@ -81,8 +83,8 @@ class TwoAppCrossProcessEmulatorTest {
 
         // 1. Launch REAL PocketCloud Server APK
         Log.i(tag, "Launching real PocketCloud Server APK...")
-        serverLaunchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        context.startActivity(serverLaunchIntent)
+        val serverLaunchOut = device.executeShellCommand("am start -W -n $serverPkg/.MainActivity")
+        Log.i(tag, "Server launch: $serverLaunchOut")
         assertTrue(
             "PocketCloud Server did not open",
             device.wait(Until.hasObject(By.text("PocketCloud Server")), 12_000)
@@ -97,7 +99,6 @@ class TwoAppCrossProcessEmulatorTest {
             device.wait(Until.hasObject(By.text(Pattern.compile("(?i)use this folder|documents"))), 10_000)
             Thread.sleep(1000)
 
-            // Navigate into Documents -> PocketCloudE2E if visible
             device.findObject(By.text("Documents"))?.let {
                 it.click()
                 Thread.sleep(1200)
@@ -112,14 +113,14 @@ class TwoAppCrossProcessEmulatorTest {
                 6_000
             )
             assertNotNull("Could not find 'USE THIS FOLDER' in Android SAF picker", useFolderBtn)
-            useFolderBtn.click()
+            useFolderBtn!!.click()
 
             val allowBtn = device.wait(
                 Until.findObject(By.text(Pattern.compile("(?i)allow"))),
                 6_000
             )
             assertNotNull("Could not find 'ALLOW' in Android SAF confirmation", allowBtn)
-            allowBtn.click()
+            allowBtn!!.click()
 
             assertTrue(
                 "Did not return to PocketCloud Server after SAF pick",
@@ -130,7 +131,7 @@ class TwoAppCrossProcessEmulatorTest {
         // 3. Tap "เปิดคลาวด์เซิร์ฟเวอร์"
         val startBtn = device.wait(Until.findObject(By.text("เปิดคลาวด์เซิร์ฟเวอร์")), 8_000)
         assertNotNull("Start Server button did not appear after SAF folder selection", startBtn)
-        startBtn.click()
+        startBtn!!.click()
 
         assertTrue(
             "PocketCloud Server did not come online",
@@ -156,9 +157,8 @@ class TwoAppCrossProcessEmulatorTest {
 
         // 4. Switch to REAL PocketCloud Client APK (completely separate Android process!)
         Log.i(tag, "Launching real PocketCloud Client APK...")
-        val clientLaunchIntent = context.packageManager.getLaunchIntentForPackage(clientPkg)!!
-        clientLaunchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        context.startActivity(clientLaunchIntent)
+        val clientLaunchOut = device.executeShellCommand("am start -W -n $clientPkg/.MainActivity")
+        Log.i(tag, "Client launch: $clientLaunchOut")
 
         assertTrue(
             "PocketCloud Client did not open",

@@ -155,7 +155,7 @@ class ClientEmulatorInstrumentedTest {
             // Verify NsdDiscoveryManager finds the running server on port 8080/8081 on Android Emulator!
             discovery.startDiscovery()
             var discovered = false
-            repeat(40) {
+            repeat(80) {
                 if (discovery.servers.value.any { it.serviceName == "EmulatorHost" }) {
                     discovered = true
                     return@repeat

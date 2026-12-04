@@ -85,6 +85,7 @@ jobs:
             adb install -r server-app/build/outputs/apk/debug/server-app-debug.apk
             adb install -r client-app/build/outputs/apk/debug/client-app-debug.apk
             ./gradlew :server-app:connectedDebugAndroidTest :client-app:connectedDebugAndroidTest --console=plain
+            adb logcat -d -s TwoAppE2E:I
             adb logcat -c
             adb shell am start -W -n com.pocketcloud.server/.MainActivity
             sleep 3

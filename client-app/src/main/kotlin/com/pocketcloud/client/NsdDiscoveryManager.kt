@@ -430,24 +430,34 @@ class NsdDiscoveryManager(context: Context) {
                     targetIps.addAll(generated)
                 }
 
-                val portsToCheck = listOf(CloudProtocol.DEFAULT_PORT, CloudProtocol.DEFAULT_PORT + 1)
                 val semaphore = Semaphore(64)
-                val jobs = mutableListOf<Job>()
-
-                for (candidateIp in targetIps) {
-                    jobs += launch {
+                // Pass 1: Fast scan on primary default port (8080) — loopback & Hotspot gateways run first!
+                val pass1Jobs = targetIps.map { candidateIp ->
+                    launch {
                         semaphore.withPermit {
                             if (!isActive) return@withPermit
-                            for (port in portsToCheck) {
-                                if (isBoundTcpPortOpen(candidateIp, port, 850)) {
-                                    probeHttpPing(candidateIp, port)
-                                    break
-                                }
+                            if (isBoundTcpPortOpen(candidateIp, CloudProtocol.DEFAULT_PORT, 750)) {
+                                probeHttpPing(candidateIp, CloudProtocol.DEFAULT_PORT)
                             }
                         }
                     }
                 }
-                jobs.joinAll()
+                pass1Jobs.joinAll()
+
+                // Pass 2: Fallback port (8081) only if nothing found yet on 8080
+                if (_servers.value.isEmpty() && isActive) {
+                    val pass2Jobs = targetIps.take(260).map { candidateIp ->
+                        launch {
+                            semaphore.withPermit {
+                                if (!isActive) return@withPermit
+                                if (isBoundTcpPortOpen(candidateIp, CloudProtocol.DEFAULT_PORT + 1, 700)) {
+                                    probeHttpPing(candidateIp, CloudProtocol.DEFAULT_PORT + 1)
+                                }
+                            }
+                        }
+                    }
+                    pass2Jobs.joinAll()
+                }
                 updateScanSummary()
             } finally {
                 _isScanning.value = false
