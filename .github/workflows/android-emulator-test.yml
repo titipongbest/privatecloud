@@ -80,12 +80,14 @@ jobs:
           disable-animations: true
           script: |
             ./gradlew :server-app:assembleDebug :client-app:assembleDebug --console=plain
+            ./gradlew :server-app:connectedDebugAndroidTest --console=plain
             adb shell mkdir -p /sdcard/Documents/PocketCloudE2E
             adb shell "echo 'Hello from real Android 14 Server SAF!' > /sdcard/Documents/PocketCloudE2E/hello_e2e.txt"
             adb install -r server-app/build/outputs/apk/debug/server-app-debug.apk
-            adb install -r client-app/build/outputs/apk/debug/client-app-debug.apk
-            ./gradlew :server-app:connectedDebugAndroidTest :client-app:connectedDebugAndroidTest --console=plain
+            ./gradlew :client-app:connectedDebugAndroidTest --console=plain
             adb logcat -d -s TwoAppE2E:I
+            adb install -r server-app/build/outputs/apk/debug/server-app-debug.apk
+            adb install -r client-app/build/outputs/apk/debug/client-app-debug.apk
             adb logcat -c
             adb shell am start -W -n com.pocketcloud.server/.MainActivity
             sleep 3
