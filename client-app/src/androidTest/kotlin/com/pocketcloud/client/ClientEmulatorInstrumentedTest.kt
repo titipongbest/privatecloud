@@ -238,4 +238,180 @@ class ClientEmulatorInstrumentedTest {
             rootDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun documentsProviderFullSafReadWriteCreateDeleteWorksOnAndroidEmulator() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val rootDir = File(context.cacheDir, "emu_saf_provider_e2e").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        File(rootDir, "hello.txt").writeText("Hello from PocketCloud SAF Provider!")
+
+        val storage = object : com.pocketcloud.shared.CloudStorage {
+            override fun getRootName(): String = "SafCloudRoot"
+            override fun listFiles(relativePath: String): List<CloudItem>? {
+                val dir = if (relativePath.isBlank()) rootDir else File(rootDir, relativePath)
+                if (!dir.exists() || !dir.isDirectory) return null
+                return dir.listFiles()?.map { f ->
+                    CloudItem(
+                        name = f.name,
+                        path = if (relativePath.isBlank()) f.name else "$relativePath/${f.name}",
+                        isDirectory = f.isDirectory,
+                        size = if (f.isDirectory) 0L else f.length(),
+                        lastModified = f.lastModified(),
+                        mimeType = if (f.isDirectory) "inode/directory" else CloudProtocol.guessMimeType(f.name)
+                    )
+                } ?: emptyList()
+            }
+            override fun getItem(relativePath: String): CloudItem? {
+                val f = File(rootDir, relativePath)
+                if (!f.exists()) return null
+                return CloudItem(
+                    name = f.name,
+                    path = relativePath,
+                    isDirectory = f.isDirectory,
+                    size = if (f.isDirectory) 0L else f.length(),
+                    lastModified = f.lastModified(),
+                    mimeType = if (f.isDirectory) "inode/directory" else CloudProtocol.guessMimeType(f.name)
+                )
+            }
+            override fun openInputStream(relativePath: String): OpenFileResult? {
+                val f = File(rootDir, relativePath)
+                if (!f.exists() || f.isDirectory) return null
+                return OpenFileResult(
+                    CloudItem(f.name, relativePath, false, f.length(), f.lastModified(), CloudProtocol.guessMimeType(f.name)),
+                    FileInputStream(f)
+                )
+            }
+            override fun createThumbnailJpeg(relativePath: String, maxDimension: Int): ByteArray? = null
+            override fun createDirectory(parentRelativePath: String, name: String): CloudItem? {
+                val dir = File(if (parentRelativePath.isBlank()) rootDir else File(rootDir, parentRelativePath), name)
+                if (!dir.exists() && !dir.mkdirs()) return null
+                val path = if (parentRelativePath.isBlank()) name else "$parentRelativePath/$name"
+                return CloudItem(name, path, true, 0L, dir.lastModified(), "inode/directory")
+            }
+            override fun saveFile(
+                parentRelativePath: String,
+                name: String,
+                mimeType: String,
+                writer: (OutputStream) -> Long
+            ): CloudItem? {
+                val target = File(if (parentRelativePath.isBlank()) rootDir else File(rootDir, parentRelativePath), name)
+                val written = FileOutputStream(target).use { writer(it) }
+                val path = if (parentRelativePath.isBlank()) name else "$parentRelativePath/$name"
+                return CloudItem(name, path, false, written, target.lastModified(), mimeType)
+            }
+            override fun delete(relativePath: String): Boolean = File(rootDir, relativePath).deleteRecursively()
+        }
+
+        val pin = "445566"
+        val handler = CloudRequestHandler(
+            storageProvider = { storage },
+            configProvider = { CloudServerConfig("SafEmuHost", pin, allowWrite = true) }
+        )
+        val httpServer = EmbeddedHttpServer(port = 0, handler = handler)
+        val store = SavedServersStore(context)
+        var savedAddr = ""
+        try {
+            httpServer.start()
+            savedAddr = "http://127.0.0.1:${httpServer.actualPort}"
+            val savedServer = SavedServer(
+                address = savedAddr,
+                pin = pin,
+                deviceName = "SafEmuHost",
+                rootFolderName = "SafCloudRoot"
+            )
+            store.save(savedServer)
+
+            val provider = PocketCloudDocumentsProvider()
+            val providerInfo = android.content.pm.ProviderInfo().apply {
+                authority = PocketCloudDocumentsProvider.authority(context)
+                exported = true
+                grantUriPermissions = true
+                readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+                writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            }
+            provider.attachInfo(context, providerInfo)
+
+            val expectedRootId = CloudSessionPool.rootIdFor(savedServer)
+            val rootDocId = PocketCloudDocumentsProvider.encodeDocId(expectedRootId, "")
+
+            // 1. queryRoots exposes our saved PocketCloud server
+            provider.queryRoots(null).use { cursor ->
+                var foundRoot = false
+                val idIdx = cursor.getColumnIndex(android.provider.DocumentsContract.Root.COLUMN_ROOT_ID)
+                while (cursor.moveToNext()) {
+                    if (cursor.getString(idIdx) == expectedRootId) {
+                        foundRoot = true
+                        break
+                    }
+                }
+                assertTrue("PocketCloud root must appear in queryRoots", foundRoot)
+            }
+
+            // 2. queryChildDocuments lists existing cloud files
+            provider.queryChildDocuments(rootDocId, null, null as String?).use { cursor ->
+                val names = mutableListOf<String>()
+                val nameIdx = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    names.add(cursor.getString(nameIdx))
+                }
+                assertTrue("Existing hello.txt must appear in SAF listing", "hello.txt" in names)
+            }
+
+            // 3. Streaming read via openDocument("r") -> StorageManager.openProxyFileDescriptor + HTTP 206 Range
+            val helloDocId = PocketCloudDocumentsProvider.encodeDocId(expectedRootId, "hello.txt")
+            provider.openDocument(helloDocId, "r", null).use { pfd ->
+                val text = FileInputStream(pfd.fileDescriptor).bufferedReader().use { it.readText() }
+                assertEquals("Hello from PocketCloud SAF Provider!", text)
+            }
+
+            // 4. Create subfolder + create file + write bytes + read back + delete
+            val newDirId = provider.createDocument(
+                rootDocId,
+                android.provider.DocumentsContract.Document.MIME_TYPE_DIR,
+                "DocsFromFiles"
+            )
+            assertTrue(provider.isChildDocument(rootDocId, newDirId))
+
+            val newFileId = provider.createDocument(newDirId, "text/plain", "note.txt")
+            val payload = "Saved directly via Android System Files SAF!"
+            provider.openDocument(newFileId, "wt", null).use { pfd ->
+                FileOutputStream(pfd.fileDescriptor).use { out ->
+                    out.write(payload.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+            }
+
+            // Wait briefly for ParcelFileDescriptor close-listener upload to complete
+            var uploadedOnServer = false
+            repeat(30) {
+                val f = File(rootDir, "DocsFromFiles/note.txt")
+                if (f.exists() && f.readText() == payload) {
+                    uploadedOnServer = true
+                    return@repeat
+                }
+                delay(100)
+            }
+            assertTrue("Staged write must upload to server on close", uploadedOnServer)
+
+            // Read back through streaming proxy descriptor
+            provider.openDocument(newFileId, "r", null).use { pfd ->
+                val readBack = FileInputStream(pfd.fileDescriptor).bufferedReader().use { it.readText() }
+                assertEquals(payload, readBack)
+            }
+
+            // 5. Delete via SAF deleteDocument
+            provider.deleteDocument(newFileId)
+            assertTrue("Deleted file must be removed from server", !File(rootDir, "DocsFromFiles/note.txt").exists())
+
+            provider.shutdown()
+        } finally {
+            if (savedAddr.isNotBlank()) store.remove(savedAddr)
+            CloudSessionPool.closeAllPoolOwned()
+            httpServer.stop()
+            rootDir.deleteRecursively()
+        }
+    }
 }

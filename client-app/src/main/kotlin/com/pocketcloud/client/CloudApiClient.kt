@@ -148,7 +148,7 @@ class CloudApiClient(
             .build()
     }
 
-    suspend fun fetchThumbnail(relativePath: String, maxDim: Int = 160): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun fetchThumbnailBytes(relativePath: String, maxDim: Int = 160): ByteArray? = withContext(Dispatchers.IO) {
         val encoded = CloudProtocol.urlEncode(relativePath)
         val req = requestBuilder("/api/thumbnail?path=$encoded&size=$maxDim").get().build()
         val client = if (maxDim <= 360) thumbnailHttpClient else okHttp
@@ -159,8 +159,141 @@ class CloudApiClient(
             if (!resp.isSuccessful) {
                 throw parseError(resp.code, resp.body?.string())
             }
-            val bytes = resp.body?.bytes() ?: return@use null
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            resp.body?.bytes()
+        }
+    }
+
+    suspend fun fetchThumbnail(relativePath: String, maxDim: Int = 160): Bitmap? = withContext(Dispatchers.IO) {
+        val bytes = fetchThumbnailBytes(relativePath, maxDim) ?: return@withContext null
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }
+
+    suspend fun headFileSize(relativePath: String): Long? = withContext(Dispatchers.IO) {
+        val encoded = CloudProtocol.urlEncode(relativePath)
+        val req = requestBuilder("/api/download?path=$encoded").head().build()
+        okHttp.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw parseError(resp.code, resp.body?.string())
+            }
+            resp.header("Content-Length")?.toLongOrNull()
+        }
+    }
+
+    suspend fun readRange(relativePath: String, offset: Long, length: Int): ByteArray = withContext(Dispatchers.IO) {
+        if (length <= 0) return@withContext ByteArray(0)
+        val safeOffset = offset.coerceAtLeast(0L)
+        val end = safeOffset + length.toLong() - 1L
+        val encoded = CloudProtocol.urlEncode(relativePath)
+        val req = requestBuilder("/api/download?path=$encoded")
+            .addHeader("Range", "bytes=$safeOffset-$end")
+            .get()
+            .build()
+        okHttp.newCall(req).execute().use { resp ->
+            if (resp.code == 416) {
+                return@use ByteArray(0)
+            }
+            if (!resp.isSuccessful && resp.code != 206) {
+                throw parseError(resp.code, resp.body?.string())
+            }
+            val bytes = resp.body?.bytes() ?: return@use ByteArray(0)
+            if (resp.code == 206) {
+                bytes
+            } else {
+                // Server returned 200 OK full body: slice requested window safely
+                if (safeOffset >= bytes.size) return@use ByteArray(0)
+                val startIdx = safeOffset.toInt()
+                val endIdx = minOf(bytes.size, startIdx + length)
+                bytes.copyOfRange(startIdx, endIdx)
+            }
+        }
+    }
+
+    suspend fun downloadToFile(relativePath: String, destFile: File): Long = withContext(Dispatchers.IO) {
+        val encoded = CloudProtocol.urlEncode(relativePath)
+        val req = requestBuilder("/api/download?path=$encoded").get().build()
+        okHttp.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw parseError(resp.code, resp.body?.string())
+            }
+            val body = resp.body ?: throw CloudApiException("ไม่พบข้อมูลไฟล์")
+            var written = 0L
+            body.byteStream().use { input ->
+                FileOutputStream(destFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                        written += read
+                    }
+                    output.flush()
+                }
+            }
+            written
+        }
+    }
+
+    suspend fun uploadFile(
+        parentPath: String,
+        fileName: String,
+        mimeType: String,
+        sourceFile: File
+    ): CloudItem = withContext(Dispatchers.IO) {
+        val safeName = CloudProtocol.sanitizeFileName(fileName)
+        val effectiveMime = mimeType.ifBlank { CloudProtocol.guessMimeType(safeName) }
+        val encodedPath = CloudProtocol.urlEncode(parentPath)
+        val encodedName = CloudProtocol.urlEncode(safeName)
+        val fileLen = sourceFile.length()
+
+        val streamingBody = object : RequestBody() {
+            override fun contentType(): MediaType? = effectiveMime.toMediaTypeOrNull()
+            override fun contentLength(): Long = fileLen
+            override fun writeTo(sink: BufferedSink) {
+                sourceFile.inputStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        sink.write(buf, 0, read)
+                    }
+                    sink.flush()
+                }
+            }
+        }
+
+        val req = requestBuilder("/api/upload?path=$encodedPath&name=$encodedName")
+            .post(streamingBody)
+            .build()
+        okHttp.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string()
+            if (!resp.isSuccessful || bodyStr == null) {
+                throw parseError(resp.code, bodyStr)
+            }
+            CloudProtocol.json.decodeFromString(bodyStr)
+        }
+    }
+
+    suspend fun uploadBytes(
+        parentPath: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray
+    ): CloudItem = withContext(Dispatchers.IO) {
+        val safeName = CloudProtocol.sanitizeFileName(fileName)
+        val effectiveMime = mimeType.ifBlank { CloudProtocol.guessMimeType(safeName) }
+        val encodedPath = CloudProtocol.urlEncode(parentPath)
+        val encodedName = CloudProtocol.urlEncode(safeName)
+
+        val body = bytes.toRequestBody(effectiveMime.toMediaTypeOrNull())
+        val req = requestBuilder("/api/upload?path=$encodedPath&name=$encodedName")
+            .post(body)
+            .build()
+        okHttp.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string()
+            if (!resp.isSuccessful || bodyStr == null) {
+                throw parseError(resp.code, bodyStr)
+            }
+            CloudProtocol.json.decodeFromString(bodyStr)
         }
     }
 

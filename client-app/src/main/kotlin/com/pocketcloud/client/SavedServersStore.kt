@@ -16,7 +16,8 @@ data class SavedServer(
 )
 
 class SavedServersStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("pocketcloud_client_prefs", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("pocketcloud_client_prefs", Context.MODE_PRIVATE)
     private val key = "saved_servers_v2_json"
 
     fun loadAll(): List<SavedServer> {
@@ -35,12 +36,14 @@ class SavedServersStore(context: Context) {
             .sortedByDescending { it.lastConnectedAt }
             .take(12)
         prefs.edit().putString(key, CloudProtocol.json.encodeToString(updated)).apply()
+        CloudSessionPool.notifyRootsChanged(appContext)
         return updated
     }
 
     fun remove(address: String): List<SavedServer> {
         val updated = loadAll().filterNot { it.address.equals(address, ignoreCase = true) }
         prefs.edit().putString(key, CloudProtocol.json.encodeToString(updated)).apply()
+        CloudSessionPool.notifyRootsChanged(appContext)
         return updated
     }
 }

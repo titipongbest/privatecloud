@@ -311,14 +311,21 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 activeApiClient = finalClient
                 discoveryManager.stopDiscovery()
 
-                val updatedSaved = savedStore.save(
-                    SavedServer(
-                        address = spec.displayAddress,
-                        pin = spec.pin,
-                        deviceName = finalInfo.deviceName,
-                        rootFolderName = finalInfo.rootFolderName,
-                        cloudId = spec.cloudId
-                    )
+                val savedEntry = SavedServer(
+                    address = spec.displayAddress,
+                    pin = spec.pin,
+                    deviceName = finalInfo.deviceName,
+                    rootFolderName = finalInfo.rootFolderName,
+                    cloudId = spec.cloudId
+                )
+                val updatedSaved = savedStore.save(savedEntry)
+                CloudSessionPool.registerUiSession(
+                    context = appContext,
+                    server = savedEntry,
+                    client = finalClient,
+                    serverInfo = finalInfo,
+                    mode = finalMode,
+                    bridge = newBridge
                 )
 
                 _state.update {
@@ -415,6 +422,21 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 activeTunnelBridge = newBridge
                 activeApiClient = newClient
                 autoReconnectLoopJob?.cancel()
+
+                CloudSessionPool.registerUiSession(
+                    context = appContext,
+                    server = SavedServer(
+                        address = spec.displayAddress,
+                        pin = spec.pin,
+                        deviceName = newInfo.deviceName,
+                        rootFolderName = newInfo.rootFolderName,
+                        cloudId = spec.cloudId
+                    ),
+                    client = newClient,
+                    serverInfo = newInfo,
+                    mode = newMode,
+                    bridge = newBridge
+                )
 
                 _state.update { state ->
                     val updatedStreamUrl = state.streamingItem?.let { newClient.buildStreamUrl(it.path) }
@@ -815,9 +837,9 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         autoReconnectLoopJob?.cancel()
         loadDirJob?.cancel()
         previewJob?.cancel()
+        closeBridgeQuietly()
         activeConnectionSpec = null
         activeApiClient = null
-        closeBridgeQuietly()
         _state.update {
             it.copy(
                 isConnected = false,
@@ -840,7 +862,13 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun closeBridgeQuietly() {
-        runCatching { activeTunnelBridge?.close() }
+        val bridge = activeTunnelBridge
+        val spec = activeConnectionSpec
+        CloudSessionPool.unregisterUiSession(
+            server = spec?.let { SavedServer(it.displayAddress, it.pin, "", "", it.cloudId) },
+            bridge = bridge
+        )
+        runCatching { bridge?.close() }
         activeTunnelBridge = null
     }
 

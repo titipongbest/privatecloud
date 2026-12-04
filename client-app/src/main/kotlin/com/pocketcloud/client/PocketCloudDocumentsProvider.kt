@@ -1,0 +1,585 @@
+package com.pocketcloud.client
+
+import android.content.Context
+import android.content.res.AssetFileDescriptor
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.graphics.Point
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
+import android.os.ProxyFileDescriptorCallback
+import android.os.storage.StorageManager
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import android.provider.DocumentsContract.Root
+import android.provider.DocumentsProvider
+import android.system.ErrnoException
+import android.system.OsConstants
+import com.pocketcloud.shared.CloudItem
+import com.pocketcloud.shared.CloudProtocol
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import java.io.File
+import java.io.FileNotFoundException
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Full-featured Android Storage Access Framework (SAF) DocumentsProvider for PocketCloud.
+ *
+ * Makes every saved/connected PocketCloud server appear natively inside:
+ * - Android System Files app (AOSP Files / Material Files / Solid Explorer)
+ * - System File Picker (attaching or saving files from any Android app)
+ *
+ * Supports:
+ * - Browsing folders & metadata with fast caching
+ * - Streaming random-access reads via StorageManager.openProxyFileDescriptor + HTTP 206 Range (no full pre-download!)
+ * - Writing / copying files into PocketCloud (staged locally and uploaded on close)
+ * - Creating folders & files (createDocument)
+ * - Deleting files & folders (deleteDocument)
+ * - Photo & video thumbnails (openDocumentThumbnail)
+ * - Auto-reconnect on unstable network without dropping Android Files
+ */
+class PocketCloudDocumentsProvider : DocumentsProvider() {
+
+    companion object {
+        fun authority(context: Context): String = "${context.packageName}.documents"
+
+        private val DEFAULT_ROOT_PROJECTION = arrayOf(
+            Root.COLUMN_ROOT_ID,
+            Root.COLUMN_FLAGS,
+            Root.COLUMN_ICON,
+            Root.COLUMN_TITLE,
+            Root.COLUMN_SUMMARY,
+            Root.COLUMN_DOCUMENT_ID,
+            Root.COLUMN_MIME_TYPES
+        )
+
+        private val DEFAULT_DOCUMENT_PROJECTION = arrayOf(
+            Document.COLUMN_DOCUMENT_ID,
+            Document.COLUMN_MIME_TYPE,
+            Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_LAST_MODIFIED,
+            Document.COLUMN_FLAGS,
+            Document.COLUMN_SIZE
+        )
+
+        private const val META_CACHE_TTL_MS = 2 * 60_000L
+        private const val MAX_META_CACHE = 8_000
+        private const val READ_AHEAD_CHUNK_BYTES = 256 * 1024
+
+        fun encodeDocId(rootId: String, relativePath: String): String {
+            val clean = relativePath.trim('/')
+            return "$rootId:$clean"
+        }
+
+        fun decodeDocId(documentId: String): Pair<String, String> {
+            val idx = documentId.indexOf(':')
+            if (idx <= 0) return documentId to ""
+            return documentId.substring(0, idx) to documentId.substring(idx + 1).trim('/')
+        }
+
+        fun parentPathOf(relativePath: String): String {
+            val clean = relativePath.trim('/')
+            if (!clean.contains('/')) return ""
+            return clean.substringBeforeLast('/')
+        }
+    }
+
+    private data class CachedDocMeta(
+        val item: CloudItem,
+        val allowWrite: Boolean,
+        val cachedAtMs: Long
+    )
+
+    private val metaCache = ConcurrentHashMap<String, CachedDocMeta>()
+    private var proxyThread: HandlerThread? = null
+    private var proxyHandler: Handler? = null
+
+    override fun onCreate(): Boolean {
+        val thread = HandlerThread("PocketCloudSafIO").apply { start() }
+        proxyThread = thread
+        proxyHandler = Handler(thread.looper)
+        return true
+    }
+
+    override fun shutdown() {
+        metaCache.clear()
+        runCatching { proxyThread?.quitSafely() }
+        proxyThread = null
+        proxyHandler = null
+        super.shutdown()
+    }
+
+    private fun appContext(): Context =
+        context?.applicationContext ?: throw IllegalStateException("DocumentsProvider context unavailable")
+
+    private fun ensureIoHandler(): Handler {
+        proxyHandler?.let { return it }
+        synchronized(this) {
+            proxyHandler?.let { return it }
+            val thread = HandlerThread("PocketCloudSafIO").apply { start() }
+            val h = Handler(thread.looper)
+            proxyThread = thread
+            proxyHandler = h
+            return h
+        }
+    }
+
+    private fun putMeta(rootId: String, item: CloudItem, allowWrite: Boolean) {
+        if (metaCache.size >= MAX_META_CACHE) {
+            metaCache.clear()
+        }
+        val docId = encodeDocId(rootId, item.path)
+        metaCache[docId] = CachedDocMeta(item, allowWrite, System.currentTimeMillis())
+    }
+
+    private fun getMeta(docId: String): CachedDocMeta? {
+        val entry = metaCache[docId] ?: return null
+        if (System.currentTimeMillis() - entry.cachedAtMs > META_CACHE_TTL_MS) {
+            metaCache.remove(docId)
+            return null
+        }
+        return entry
+    }
+
+    private fun invalidateMeta(docId: String) {
+        metaCache.remove(docId)
+        val prefix = "$docId/"
+        val iter = metaCache.keys.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().startsWith(prefix)) {
+                iter.remove()
+            }
+        }
+    }
+
+    private fun notifyChildrenChanged(rootId: String, parentPath: String) {
+        val ctx = context ?: return
+        val parentDocId = encodeDocId(rootId, parentPath)
+        val uri = DocumentsContract.buildChildDocumentsUri(authority(ctx), parentDocId)
+        runCatching { ctx.contentResolver.notifyChange(uri, null, false) }
+    }
+
+    override fun queryRoots(projection: Array<out String>?): Cursor {
+        val ctx = appContext()
+        val result = MatrixCursor(projection ?: DEFAULT_ROOT_PROJECTION)
+        val servers = CloudSessionPool.listAllRootServers(ctx)
+
+        for (server in servers) {
+            val rootId = CloudSessionPool.rootIdFor(server)
+            val cached = CloudSessionPool.getCachedSession(rootId)
+            val allowWrite = cached?.serverInfo?.allowWrite ?: true
+            val title = server.deviceName.ifBlank { "PocketCloud" }
+            val summary = buildString {
+                if (server.rootFolderName.isNotBlank()) {
+                    append(server.rootFolderName)
+                } else {
+                    append(server.address)
+                }
+                if (cached != null && cached.mode.isNotBlank()) {
+                    append(" • ")
+                    append(cached.mode)
+                }
+            }
+
+            var flags = Root.FLAG_SUPPORTS_IS_CHILD
+            if (allowWrite) {
+                flags = flags or Root.FLAG_SUPPORTS_CREATE
+            }
+
+            result.newRow().apply {
+                add(Root.COLUMN_ROOT_ID, rootId)
+                add(Root.COLUMN_FLAGS, flags)
+                add(Root.COLUMN_ICON, R.mipmap.ic_launcher)
+                add(Root.COLUMN_TITLE, "PocketCloud • $title")
+                add(Root.COLUMN_SUMMARY, summary)
+                add(Root.COLUMN_DOCUMENT_ID, encodeDocId(rootId, ""))
+                add(Root.COLUMN_MIME_TYPES, "*/*")
+            }
+        }
+        return result
+    }
+
+    override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
+        val ctx = appContext()
+        val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
+        val (rootId, relPath) = decodeDocId(documentId)
+
+        if (relPath.isEmpty()) {
+            val cachedSession = CloudSessionPool.getCachedSession(rootId)
+            val server = cachedSession?.server ?: CloudSessionPool.findServerByRootId(ctx, rootId)
+            val allowWrite = cachedSession?.serverInfo?.allowWrite ?: true
+            val displayName = server?.rootFolderName?.ifBlank { server.deviceName }?.ifBlank { "PocketCloud" }
+                ?: "PocketCloud"
+            var flags = 0
+            if (allowWrite) {
+                flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE
+            }
+            result.newRow().apply {
+                add(Document.COLUMN_DOCUMENT_ID, encodeDocId(rootId, ""))
+                add(Document.COLUMN_MIME_TYPE, Document.MIME_TYPE_DIR)
+                add(Document.COLUMN_DISPLAY_NAME, displayName)
+                add(Document.COLUMN_LAST_MODIFIED, System.currentTimeMillis())
+                add(Document.COLUMN_FLAGS, flags)
+                add(Document.COLUMN_SIZE, 0L)
+            }
+            return result
+        }
+
+        var meta = getMeta(documentId)
+        if (meta == null) {
+            // Populate cache by listing parent folder on cloud server
+            val parentPath = parentPathOf(relPath)
+            runCatching {
+                runBlocking(Dispatchers.IO) {
+                    CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                        val list = session.client.listFiles(parentPath)
+                        val writable = session.serverInfo.allowWrite
+                        for (child in list.items) {
+                            putMeta(rootId, child, writable)
+                        }
+                    }
+                }
+            }
+            meta = getMeta(documentId)
+        }
+
+        if (meta != null) {
+            appendItemRow(result, rootId, meta.item, meta.allowWrite)
+            return result
+        }
+
+        throw FileNotFoundException("ไม่พบไฟล์บนคลาวด์: $relPath")
+    }
+
+    override fun queryChildDocuments(
+        parentDocumentId: String,
+        projection: Array<out String>?,
+        sortOrder: String?
+    ): Cursor {
+        val ctx = appContext()
+        val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
+        val (rootId, relPath) = decodeDocId(parentDocumentId)
+
+        val (items, allowWrite) = try {
+            runBlocking(Dispatchers.IO) {
+                CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                    val list = session.client.listFiles(relPath)
+                    list.items to session.serverInfo.allowWrite
+                }
+            }
+        } catch (e: Exception) {
+            throw FileNotFoundException("ไม่สามารถเชื่อมต่อคลาวด์ได้: ${e.message}")
+        }
+
+        for (item in items) {
+            putMeta(rootId, item, allowWrite)
+            appendItemRow(result, rootId, item, allowWrite)
+        }
+
+        val notifyUri = DocumentsContract.buildChildDocumentsUri(authority(ctx), parentDocumentId)
+        result.setNotificationUri(ctx.contentResolver, notifyUri)
+        return result
+    }
+
+    override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
+        val (parentRoot, parentPath) = decodeDocId(parentDocumentId)
+        val (childRoot, childPath) = decodeDocId(documentId)
+        if (parentRoot != childRoot) return false
+        if (parentPath.isEmpty()) return true
+        return childPath == parentPath || childPath.startsWith("$parentPath/")
+    }
+
+    override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
+        val ctx = appContext()
+        val (rootId, parentPath) = decodeDocId(parentDocumentId)
+        val safeName = CloudProtocol.sanitizeFileName(displayName)
+        val isDir = mimeType == Document.MIME_TYPE_DIR
+
+        val (created, allowWrite) = try {
+            runBlocking(Dispatchers.IO) {
+                CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                    if (!session.serverInfo.allowWrite) {
+                        throw SecurityException("เซิร์ฟเวอร์เปิดโหมดอ่านอย่างเดียว")
+                    }
+                    val item = if (isDir) {
+                        session.client.createFolder(parentPath, safeName)
+                    } else {
+                        val effectiveMime = mimeType.ifBlank { CloudProtocol.guessMimeType(safeName) }
+                        session.client.uploadBytes(parentPath, safeName, effectiveMime, ByteArray(0))
+                    }
+                    item to session.serverInfo.allowWrite
+                }
+            }
+        } catch (e: Exception) {
+            throw FileNotFoundException("สร้างไฟล์/โฟลเดอร์ไม่สำเร็จ: ${e.message}")
+        }
+
+        putMeta(rootId, created, allowWrite)
+        notifyChildrenChanged(rootId, parentPath)
+        return encodeDocId(rootId, created.path)
+    }
+
+    override fun deleteDocument(documentId: String) {
+        val ctx = appContext()
+        val (rootId, relPath) = decodeDocId(documentId)
+        if (relPath.isBlank()) {
+            throw FileNotFoundException("ไม่สามารถลบโฟลเดอร์หลักได้")
+        }
+
+        try {
+            runBlocking(Dispatchers.IO) {
+                CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                    if (!session.serverInfo.allowWrite) {
+                        throw SecurityException("เซิร์ฟเวอร์เปิดโหมดอ่านอย่างเดียว")
+                    }
+                    session.client.deleteItem(relPath)
+                }
+            }
+        } catch (e: Exception) {
+            throw FileNotFoundException("ลบไม่สำเร็จ: ${e.message}")
+        }
+
+        invalidateMeta(documentId)
+        notifyChildrenChanged(rootId, parentPathOf(relPath))
+    }
+
+    override fun openDocumentThumbnail(
+        documentId: String,
+        sizeHint: Point?,
+        signal: CancellationSignal?
+    ): AssetFileDescriptor {
+        val ctx = appContext()
+        val (rootId, relPath) = decodeDocId(documentId)
+        if (relPath.isBlank()) throw FileNotFoundException("Root has no thumbnail")
+
+        val maxDim = sizeHint?.let { maxOf(it.x, it.y) }?.coerceIn(160, 512) ?: 256
+        val jpegBytes = try {
+            runBlocking(Dispatchers.IO) {
+                CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                    session.client.fetchThumbnailBytes(relPath, maxDim)
+                }
+            }
+        } catch (e: Exception) {
+            throw FileNotFoundException("โหลดรูปตัวอย่างไม่สำเร็จ: ${e.message}")
+        } ?: throw FileNotFoundException("ไม่มีรูปตัวอย่างสำหรับไฟล์นี้")
+
+        if (signal?.isCanceled == true) {
+            throw FileNotFoundException("Cancelled")
+        }
+
+        val thumbDir = File(ctx.cacheDir, "saf_thumbs").apply { mkdirs() }
+        trimDirectoryIfNeeded(thumbDir, maxFiles = 60)
+        val thumbFile = File(thumbDir, "thumb_${Math.abs(documentId.hashCode())}_$maxDim.jpg")
+        thumbFile.writeBytes(jpegBytes)
+        val pfd = ParcelFileDescriptor.open(thumbFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        return AssetFileDescriptor(pfd, 0L, AssetFileDescriptor.UNKNOWN_LENGTH)
+    }
+
+    override fun openDocument(
+        documentId: String,
+        mode: String,
+        signal: CancellationSignal?
+    ): ParcelFileDescriptor {
+        val ctx = appContext()
+        val (rootId, relPath) = decodeDocId(documentId)
+        if (relPath.isBlank()) {
+            throw FileNotFoundException("ไม่สามารถเปิดโฟลเดอร์เป็นไฟล์ได้")
+        }
+
+        val isWriteMode = mode.contains('w', ignoreCase = true) ||
+            mode.contains('a', ignoreCase = true) ||
+            mode.contains('t', ignoreCase = true)
+
+        if (!isWriteMode) {
+            return openStreamingReadDescriptor(ctx, rootId, relPath, documentId)
+        }
+
+        return openStagedWriteDescriptor(ctx, rootId, relPath, documentId, mode)
+    }
+
+    private fun openStreamingReadDescriptor(
+        ctx: Context,
+        rootId: String,
+        relPath: String,
+        documentId: String
+    ): ParcelFileDescriptor {
+        val cachedSize = getMeta(documentId)?.item?.size?.takeIf { it > 0L }
+        val resolvedSize = cachedSize ?: try {
+            runBlocking(Dispatchers.IO) {
+                CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                    session.client.headFileSize(relPath) ?: 0L
+                }
+            }
+        } catch (e: Exception) {
+            throw FileNotFoundException("เปิดอ่านไฟล์ไม่สำเร็จ: ${e.message}")
+        }
+
+        val storageManager = ctx.getSystemService(Context.STORAGE_SERVICE) as StorageManager
+        val callback = CloudRangeProxyCallback(ctx, rootId, relPath, resolvedSize)
+        return storageManager.openProxyFileDescriptor(
+            ParcelFileDescriptor.MODE_READ_ONLY,
+            callback,
+            ensureIoHandler()
+        )
+    }
+
+    private fun openStagedWriteDescriptor(
+        ctx: Context,
+        rootId: String,
+        relPath: String,
+        documentId: String,
+        mode: String
+    ): ParcelFileDescriptor {
+        val stagingDir = File(ctx.cacheDir, "saf_write_staging").apply { mkdirs() }
+        val fileName = relPath.substringAfterLast('/')
+        val parentPath = parentPathOf(relPath)
+        val stagingFile = File(stagingDir, "${UUID.randomUUID()}_${CloudProtocol.sanitizeFileName(fileName)}")
+
+        val wantsRead = mode.contains('r', ignoreCase = true)
+        val wantsTruncate = mode.contains('t', ignoreCase = true)
+        if (wantsRead && !wantsTruncate) {
+            runCatching {
+                runBlocking(Dispatchers.IO) {
+                    CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                        session.client.downloadToFile(relPath, stagingFile)
+                    }
+                }
+            }
+        } else {
+            stagingFile.createNewFile()
+        }
+
+        val pfdMode = ParcelFileDescriptor.parseMode(mode)
+        return ParcelFileDescriptor.open(stagingFile, pfdMode, ensureIoHandler()) { closeError ->
+            try {
+                if (closeError == null && stagingFile.exists()) {
+                    val mime = getMeta(documentId)?.item?.mimeType?.ifBlank { CloudProtocol.guessMimeType(fileName) }
+                        ?: CloudProtocol.guessMimeType(fileName)
+                    runCatching {
+                        runBlocking(Dispatchers.IO) {
+                            CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                                val uploaded = session.client.uploadFile(parentPath, fileName, mime, stagingFile)
+                                putMeta(rootId, uploaded, session.serverInfo.allowWrite)
+                            }
+                        }
+                        notifyChildrenChanged(rootId, parentPath)
+                    }
+                }
+            } finally {
+                runCatching { stagingFile.delete() }
+            }
+        }
+    }
+
+    private fun appendItemRow(
+        cursor: MatrixCursor,
+        rootId: String,
+        item: CloudItem,
+        allowWrite: Boolean
+    ) {
+        val docId = encodeDocId(rootId, item.path)
+        val mime = if (item.isDirectory) {
+            Document.MIME_TYPE_DIR
+        } else {
+            item.mimeType.ifBlank { CloudProtocol.guessMimeType(item.name) }
+        }
+
+        var flags = 0
+        if (item.isDirectory) {
+            if (allowWrite) {
+                flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_SUPPORTS_DELETE
+            }
+        } else {
+            if (CloudProtocol.isImageMime(mime, item.name) || CloudProtocol.isVideoMime(mime, item.name)) {
+                flags = flags or Document.FLAG_SUPPORTS_THUMBNAIL
+            }
+            if (allowWrite) {
+                flags = flags or Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_DELETE
+            }
+        }
+
+        cursor.newRow().apply {
+            add(Document.COLUMN_DOCUMENT_ID, docId)
+            add(Document.COLUMN_MIME_TYPE, mime)
+            add(Document.COLUMN_DISPLAY_NAME, item.name)
+            add(Document.COLUMN_LAST_MODIFIED, item.lastModified.takeIf { it > 0L })
+            add(Document.COLUMN_FLAGS, flags)
+            add(Document.COLUMN_SIZE, if (item.isDirectory) 0L else item.size)
+        }
+    }
+
+    private fun trimDirectoryIfNeeded(dir: File, maxFiles: Int) {
+        val files = dir.listFiles() ?: return
+        if (files.size <= maxFiles) return
+        files.sortedBy { it.lastModified() }
+            .take(files.size - maxFiles)
+            .forEach { runCatching { it.delete() } }
+    }
+
+    /**
+     * Random-access streaming ProxyFileDescriptorCallback backed by HTTP 206 Range requests
+     * with a 256 KB read-ahead cache so Android Files / Gallery / Video apps read smoothly
+     * without downloading gigabyte files upfront.
+     */
+    private class CloudRangeProxyCallback(
+        private val ctx: Context,
+        private val rootId: String,
+        private val relPath: String,
+        private val fileSize: Long
+    ) : ProxyFileDescriptorCallback() {
+
+        private var cachedOffset: Long = -1L
+        private var cachedData: ByteArray = ByteArray(0)
+
+        override fun onGetSize(): Long = fileSize
+
+        override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
+            if (size <= 0 || offset >= fileSize) return 0
+            val toRead = minOf(size.toLong(), fileSize - offset).toInt()
+
+            // Fast-path: serve directly from our 256 KB read-ahead window
+            if (cachedOffset >= 0L &&
+                offset >= cachedOffset &&
+                offset < cachedOffset + cachedData.size
+            ) {
+                val localStart = (offset - cachedOffset).toInt()
+                val available = cachedData.size - localStart
+                val copyLen = minOf(toRead, available)
+                System.arraycopy(cachedData, localStart, data, 0, copyLen)
+                return copyLen
+            }
+
+            // Fetch next 256 KB window (or larger if caller requested more)
+            val fetchLen = minOf(
+                maxOf(toRead, READ_AHEAD_CHUNK_BYTES).toLong(),
+                fileSize - offset
+            ).toInt()
+
+            val fetched = try {
+                runBlocking(Dispatchers.IO) {
+                    CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                        session.client.readRange(relPath, offset, fetchLen)
+                    }
+                }
+            } catch (_: Exception) {
+                throw ErrnoException("onRead", OsConstants.EIO)
+            }
+
+            if (fetched.isEmpty()) return 0
+            cachedOffset = offset
+            cachedData = fetched
+            val copyLen = minOf(toRead, fetched.size)
+            System.arraycopy(fetched, 0, data, 0, copyLen)
+            return copyLen
+        }
+
+        override fun onRelease() {
+            cachedOffset = -1L
+            cachedData = ByteArray(0)
+        }
+    }
+}
