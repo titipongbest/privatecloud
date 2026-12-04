@@ -157,6 +157,19 @@ object CloudProtocol {
         return guessMimeType(fileName).startsWith("image/")
     }
 
+    fun isVideoMime(mimeType: String, fileName: String = ""): Boolean {
+        if (mimeType.startsWith("video/", ignoreCase = true)) return true
+        return guessMimeType(fileName).startsWith("video/")
+    }
+
+    fun isAudioMime(mimeType: String, fileName: String = ""): Boolean {
+        if (mimeType.startsWith("audio/", ignoreCase = true)) return true
+        return guessMimeType(fileName).startsWith("audio/")
+    }
+
+    fun isMediaStreamable(mimeType: String, fileName: String = ""): Boolean =
+        isVideoMime(mimeType, fileName) || isAudioMime(mimeType, fileName)
+
     fun isTextPreviewable(mimeType: String, fileName: String = ""): Boolean {
         if (mimeType.startsWith("text/", ignoreCase = true)) return true
         if (mimeType == "application/json" || mimeType == "application/xml") return true

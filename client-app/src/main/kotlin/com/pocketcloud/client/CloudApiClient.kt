@@ -74,6 +74,29 @@ class CloudApiClient(
         }
     }
 
+    val streamHttpClient: OkHttpClient by lazy {
+        okHttp.newBuilder()
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
+
+    fun buildStreamUrl(relativePath: String): String {
+        val encodedPath = CloudProtocol.urlEncode(relativePath)
+        val tokenSuffix = if (accessPin.isNotBlank()) {
+            "&token=${CloudProtocol.urlEncode(accessPin)}"
+        } else {
+            ""
+        }
+        return "$normalizedBaseUrl/api/download?path=$encodedPath$tokenSuffix"
+    }
+
+    fun defaultAuthHeaders(): Map<String, String> =
+        if (accessPin.isNotBlank()) {
+            mapOf(CloudProtocol.HEADER_TOKEN to CloudProtocol.urlEncode(accessPin))
+        } else {
+            emptyMap()
+        }
+
     private fun requestBuilder(endpoint: String): Request.Builder {
         val builder = Request.Builder().url("$normalizedBaseUrl$endpoint")
         if (accessPin.isNotBlank()) {

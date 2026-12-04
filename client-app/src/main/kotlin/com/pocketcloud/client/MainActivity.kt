@@ -24,6 +24,7 @@ import androidx.lifecycle.lifecycleScope
 import com.pocketcloud.client.ui.ConnectScreen
 import com.pocketcloud.client.ui.FileBrowserScreen
 import com.pocketcloud.client.ui.FilePreviewDialog
+import com.pocketcloud.client.ui.MediaPlayerDialog
 import com.pocketcloud.client.ui.PocketCloudClientTheme
 import com.pocketcloud.client.ui.QrScannerDialog
 import com.pocketcloud.shared.CloudItem
@@ -195,6 +196,8 @@ class MainActivity : ComponentActivity() {
                         onItemClick = { item ->
                             if (item.isDirectory) {
                                 viewModel.loadDirectory(item.path)
+                            } else if (CloudProtocol.isMediaStreamable(item.mimeType, item.name)) {
+                                viewModel.openMediaStream(item)
                             } else if (CloudProtocol.isImageMime(item.mimeType, item.name) ||
                                 CloudProtocol.isTextPreviewable(item.mimeType, item.name)
                             ) {
@@ -223,6 +226,10 @@ class MainActivity : ComponentActivity() {
                         FilePreviewDialog(
                             item = currentPreview,
                             content = state.previewContent,
+                            imageIndex = state.previewImageIndex,
+                            imageTotal = state.previewImageTotal,
+                            onPreviousImage = { viewModel.openAdjacentImage(-1) },
+                            onNextImage = { viewModel.openAdjacentImage(1) },
                             onDismiss = { viewModel.closePreview() },
                             onDownload = {
                                 viewModel.closePreview()
@@ -231,6 +238,26 @@ class MainActivity : ComponentActivity() {
                             onOpenWith = {
                                 viewModel.closePreview()
                                 openItemWithExternalApp(currentPreview)
+                            }
+                        )
+                    }
+
+                    val activeStreamItem = state.streamingItem
+                    val streamHttpClient = viewModel.getStreamHttpClient()
+                    if (activeStreamItem != null && state.streamingUrl.isNotBlank() && streamHttpClient != null) {
+                        MediaPlayerDialog(
+                            item = activeStreamItem,
+                            streamUrl = state.streamingUrl,
+                            okHttpClient = streamHttpClient,
+                            authHeaders = viewModel.getStreamAuthHeaders(),
+                            onDismiss = { viewModel.closeMediaStream() },
+                            onDownload = {
+                                viewModel.closeMediaStream()
+                                startDownloadWithPermissionCheck(activeStreamItem)
+                            },
+                            onOpenWith = {
+                                viewModel.closeMediaStream()
+                                openItemWithExternalApp(activeStreamItem)
                             }
                         )
                     }

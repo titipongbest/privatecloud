@@ -251,6 +251,10 @@ class SafCloudStorage(
         return try {
             val target = resolveDocumentUri(relativePath) ?: return null
             if (target.isDirectory) return null
+
+            if (CloudProtocol.isVideoMime(target.mimeType, target.name)) {
+                return createVideoThumbnailJpeg(target.uri, maxDimension)
+            }
             if (!CloudProtocol.isImageMime(target.mimeType, target.name)) return null
 
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -285,6 +289,42 @@ class SafCloudStorage(
             null
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun createVideoThumbnailJpeg(uri: Uri, maxDimension: Int): ByteArray? {
+        val retriever = android.media.MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            val frame = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    1_000_000L,
+                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    maxDimension,
+                    maxDimension
+                ) ?: retriever.getScaledFrameAtTime(
+                    0L,
+                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    maxDimension,
+                    maxDimension
+                )
+            } else {
+                retriever.getFrameAtTime(1_000_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0L)
+            } ?: return null
+
+            val scaled = scaleBitmapIfNeeded(frame, maxDimension)
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
+            if (scaled !== frame) {
+                scaled.recycle()
+            }
+            frame.recycle()
+            out.toByteArray()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 

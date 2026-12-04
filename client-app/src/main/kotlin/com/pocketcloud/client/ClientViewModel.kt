@@ -13,12 +13,14 @@ import com.pocketcloud.shared.CloudCrypto
 import com.pocketcloud.shared.CloudItem
 import com.pocketcloud.shared.CloudProtocol
 import com.pocketcloud.shared.ServerInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 import java.io.Closeable
 import java.io.File
 import java.net.ConnectException
@@ -40,7 +42,11 @@ data class ClientUiState(
     val browserError: String? = null,
     val transferProgress: TransferProgress? = null,
     val previewItem: CloudItem? = null,
-    val previewContent: PreviewContent = PreviewContent.Loading
+    val previewContent: PreviewContent = PreviewContent.Loading,
+    val previewImageIndex: Int = -1,
+    val previewImageTotal: Int = 0,
+    val streamingItem: CloudItem? = null,
+    val streamingUrl: String = ""
 )
 
 class ClientViewModel(application: Application) : AndroidViewModel(application) {
@@ -55,6 +61,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     private var activeApiClient: CloudApiClient? = null
     private var activeTunnelBridge: Closeable? = null
     private var loadDirJob: Job? = null
+    private var previewJob: Job? = null
     private var handledInitialDeepLink = false
 
     init {
@@ -315,15 +322,56 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         return activeApiClient?.fetchThumbnail(path)
     }
 
+    fun getStreamHttpClient(): OkHttpClient? = activeApiClient?.streamHttpClient
+
+    fun getStreamAuthHeaders(): Map<String, String> = activeApiClient?.defaultAuthHeaders().orEmpty()
+
+    fun openMediaStream(item: CloudItem) {
+        val client = activeApiClient ?: return
+        previewJob?.cancel()
+        val url = client.buildStreamUrl(item.path)
+        _state.update {
+            it.copy(
+                previewItem = null,
+                previewImageIndex = -1,
+                previewImageTotal = 0,
+                streamingItem = item,
+                streamingUrl = url
+            )
+        }
+    }
+
+    fun closeMediaStream() {
+        _state.update { it.copy(streamingItem = null, streamingUrl = "") }
+    }
+
     fun openPreview(item: CloudItem) {
         val client = activeApiClient ?: return
-        _state.update { it.copy(previewItem = item, previewContent = PreviewContent.Loading) }
-        viewModelScope.launch {
-            if (CloudProtocol.isImageMime(item.mimeType, item.name)) {
+        previewJob?.cancel()
+
+        val isImage = CloudProtocol.isImageMime(item.mimeType, item.name)
+        val imageItems = if (isImage) {
+            _state.value.items.filter { !it.isDirectory && CloudProtocol.isImageMime(it.mimeType, it.name) }
+        } else {
+            emptyList()
+        }
+        val imgIndex = if (isImage) imageItems.indexOfFirst { it.path == item.path } else -1
+
+        _state.update {
+            it.copy(
+                previewItem = item,
+                previewContent = PreviewContent.Loading,
+                previewImageIndex = imgIndex,
+                previewImageTotal = imageItems.size
+            )
+        }
+        previewJob = viewModelScope.launch {
+            if (isImage) {
                 runCatching { client.fetchImagePreview(item.path) }
                     .onSuccess { bmp ->
-                        _state.update {
-                            it.copy(
+                        _state.update { state ->
+                            if (state.previewItem?.path != item.path) return@update state
+                            state.copy(
                                 previewContent = if (bmp != null) {
                                     PreviewContent.ImageContent(bmp)
                                 } else {
@@ -333,26 +381,49 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     .onFailure { e ->
-                        _state.update {
-                            it.copy(previewContent = PreviewContent.Error(e.message ?: "โหลดรูปไม่สำเร็จ"))
+                        if (e is CancellationException) return@onFailure
+                        _state.update { state ->
+                            if (state.previewItem?.path != item.path) return@update state
+                            state.copy(previewContent = PreviewContent.Error(e.message ?: "โหลดรูปไม่สำเร็จ"))
                         }
                     }
             } else {
                 runCatching { client.fetchTextPreview(item.path) }
                     .onSuccess { txt ->
-                        _state.update { it.copy(previewContent = PreviewContent.TextContent(txt)) }
+                        _state.update { state ->
+                            if (state.previewItem?.path != item.path) return@update state
+                            state.copy(previewContent = PreviewContent.TextContent(txt))
+                        }
                     }
                     .onFailure { e ->
-                        _state.update {
-                            it.copy(previewContent = PreviewContent.Error(e.message ?: "อ่านไฟล์ไม่สำเร็จ"))
+                        if (e is CancellationException) return@onFailure
+                        _state.update { state ->
+                            if (state.previewItem?.path != item.path) return@update state
+                            state.copy(previewContent = PreviewContent.Error(e.message ?: "อ่านไฟล์ไม่สำเร็จ"))
                         }
                     }
             }
         }
     }
 
+    fun openAdjacentImage(delta: Int) {
+        val current = _state.value.previewItem ?: return
+        val imageItems = _state.value.items.filter { !it.isDirectory && CloudProtocol.isImageMime(it.mimeType, it.name) }
+        val currentIdx = imageItems.indexOfFirst { it.path == current.path }
+        if (currentIdx < 0) return
+        val target = imageItems.getOrNull(currentIdx + delta) ?: return
+        openPreview(target)
+    }
+
     fun closePreview() {
-        _state.update { it.copy(previewItem = null) }
+        previewJob?.cancel()
+        _state.update {
+            it.copy(
+                previewItem = null,
+                previewImageIndex = -1,
+                previewImageTotal = 0
+            )
+        }
     }
 
     fun downloadItemToPublic(item: CloudItem, onToast: (String) -> Unit) {
@@ -455,6 +526,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
 
     fun disconnect() {
         loadDirJob?.cancel()
+        previewJob?.cancel()
         activeApiClient = null
         closeBridgeQuietly()
         _state.update {
@@ -465,6 +537,10 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 currentPath = "",
                 items = emptyList(),
                 previewItem = null,
+                previewImageIndex = -1,
+                previewImageTotal = 0,
+                streamingItem = null,
+                streamingUrl = "",
                 transferProgress = null,
                 browserError = null
             )

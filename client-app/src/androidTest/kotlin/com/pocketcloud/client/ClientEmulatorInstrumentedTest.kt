@@ -71,6 +71,7 @@ class ClientEmulatorInstrumentedTest {
         assertEquals("987654", parsed.pin)
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     @Test
     fun endToEndDirectAndCloudTunnelWithCloudApiClientOnAndroidEmulator() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -152,6 +153,23 @@ class ClientEmulatorInstrumentedTest {
             val preview = directClient.fetchTextPreview("readme.txt")
             assertEquals("สวัสดี PocketCloud Android Emulator!", preview)
 
+            // Verify buildStreamUrl + HTTP 206 Partial Content Range streaming with streamHttpClient & Media3 OkHttpDataSource
+            val streamUrl = directClient.buildStreamUrl("readme.txt")
+            val rangeReq = okhttp3.Request.Builder()
+                .url(streamUrl)
+                .header("Range", "bytes=0-15")
+                .build()
+            directClient.streamHttpClient.newCall(rangeReq).execute().use { resp ->
+                assertEquals(206, resp.code)
+                assertEquals("bytes", resp.header("Accept-Ranges"))
+                val chunk = resp.body?.bytes()
+                assertNotNull(chunk)
+                assertEquals(16, chunk!!.size)
+            }
+            val dataSourceFactory = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(directClient.streamHttpClient)
+                .setDefaultRequestProperties(directClient.defaultAuthHeaders())
+            assertNotNull(dataSourceFactory.createDataSource())
+
             // Verify NsdDiscoveryManager finds the running server on port 8080/8081 on Android Emulator!
             discovery.startDiscovery()
             var discovered = false
@@ -196,6 +214,16 @@ class ClientEmulatorInstrumentedTest {
                 val tunnelClient = CloudApiClient(resolved.httpBaseUrl, pin, context)
                 val info = tunnelClient.getServerInfo()
                 assertEquals("EmulatorHost", info.deviceName)
+
+                // Verify Range 206 streaming works over E2EE Cloud ID Tunnel too!
+                val tunnelRangeReq = okhttp3.Request.Builder()
+                    .url(tunnelClient.buildStreamUrl("readme.txt"))
+                    .header("Range", "bytes=0-7")
+                    .build()
+                tunnelClient.streamHttpClient.newCall(tunnelRangeReq).execute().use { resp ->
+                    assertEquals(206, resp.code)
+                    assertEquals(8, resp.body?.bytes()?.size)
+                }
 
                 val cached = tunnelClient.downloadToCache(
                     context,

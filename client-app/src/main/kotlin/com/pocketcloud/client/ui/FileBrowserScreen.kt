@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -36,6 +37,8 @@ import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.UploadFile
@@ -326,8 +329,11 @@ fun FileBrowserScreen(
                         ) {
                             items(filteredItems, key = { it.path }) { item ->
                                 val cacheKey = "${item.path}:${item.lastModified}"
-                                val isImage = !item.isDirectory && CloudProtocol.isImageMime(item.mimeType, item.name)
-                                if (isImage && !thumbnails.containsKey(cacheKey) && !failedThumbnails.containsKey(cacheKey)) {
+                                val supportsThumbnail = !item.isDirectory && (
+                                    CloudProtocol.isImageMime(item.mimeType, item.name) ||
+                                        CloudProtocol.isVideoMime(item.mimeType, item.name)
+                                    )
+                                if (supportsThumbnail && !thumbnails.containsKey(cacheKey) && !failedThumbnails.containsKey(cacheKey)) {
                                     LaunchedEffect(cacheKey) {
                                         val bmp = onLoadThumbnail(item.path)
                                         if (bmp != null) {
@@ -471,6 +477,8 @@ private fun CloudFileRow(
     onDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val isVideo = !item.isDirectory && CloudProtocol.isVideoMime(item.mimeType, item.name)
+    val isStreamable = !item.isDirectory && CloudProtocol.isMediaStreamable(item.mimeType, item.name)
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -496,6 +504,22 @@ private fun CloudFileRow(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
+                if (isVideo) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xB3000000)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
             } else {
                 val (icon, tint) = iconForItem(item)
                 Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(26.dp))
@@ -531,6 +555,16 @@ private fun CloudFileRow(
             }
             DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                 if (!item.isDirectory) {
+                    if (isStreamable) {
+                        DropdownMenuItem(
+                            text = { Text("เล่นสตรีมทันที") },
+                            leadingIcon = { Icon(Icons.Rounded.PlayCircle, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onClick()
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("ดาวน์โหลดลงเครื่อง") },
                         leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
