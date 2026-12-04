@@ -1,13 +1,17 @@
 package com.pocketcloud.client
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pocketcloud.client.ui.PreviewContent
 import com.pocketcloud.client.ui.TransferProgress
 import com.pocketcloud.shared.CloudAuthException
+import com.pocketcloud.shared.CloudBridgeHandle
 import com.pocketcloud.shared.CloudClientConnector
 import com.pocketcloud.shared.CloudCrypto
 import com.pocketcloud.shared.CloudItem
@@ -15,14 +19,20 @@ import com.pocketcloud.shared.CloudProtocol
 import com.pocketcloud.shared.ServerInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
-import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -34,6 +44,8 @@ data class ClientUiState(
     val connectError: String? = null,
     val savedServers: List<SavedServer> = emptyList(),
     val isConnected: Boolean = false,
+    val isReconnecting: Boolean = false,
+    val connectionLostMessage: String? = null,
     val connectionMode: String = "",
     val serverInfo: ServerInfo? = null,
     val currentPath: String = "",
@@ -46,10 +58,19 @@ data class ClientUiState(
     val previewImageIndex: Int = -1,
     val previewImageTotal: Int = 0,
     val streamingItem: CloudItem? = null,
-    val streamingUrl: String = ""
+    val streamingUrl: String = "",
+    val streamRetryNonce: Int = 0,
+    val thumbnailEpoch: Int = 0
 )
 
 class ClientViewModel(application: Application) : AndroidViewModel(application) {
+
+    private data class ConnectionSpec(
+        val displayAddress: String,
+        val pin: String,
+        val cloudId: String,
+        val directUrl: String
+    )
 
     private val appContext = application.applicationContext
     private val savedStore = SavedServersStore(appContext)
@@ -58,11 +79,21 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     private val _state = MutableStateFlow(ClientUiState())
     val state: StateFlow<ClientUiState> = _state.asStateFlow()
 
+    @Volatile
     private var activeApiClient: CloudApiClient? = null
-    private var activeTunnelBridge: Closeable? = null
+    @Volatile
+    private var activeTunnelBridge: CloudBridgeHandle? = null
+    @Volatile
+    private var activeConnectionSpec: ConnectionSpec? = null
+
     private var loadDirJob: Job? = null
     private var previewJob: Job? = null
+    private var autoReconnectLoopJob: Job? = null
     private var handledInitialDeepLink = false
+
+    private val reconnectMutex = Mutex()
+    private val thumbnailSemaphore = Semaphore(2)
+    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
         val saved = savedStore.loadAll()
@@ -74,7 +105,40 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 pinInput = first?.pin.orEmpty()
             )
         }
+        registerNetworkMonitor()
         discoveryManager.startDiscovery()
+    }
+
+    private fun registerNetworkMonitor() {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val snap = _state.value
+                if (!snap.isConnected || activeConnectionSpec == null) return
+                val needsHeal = activeTunnelBridge?.isAlive == false ||
+                    snap.connectionLostMessage != null ||
+                    snap.browserError != null ||
+                    snap.previewContent is PreviewContent.Error
+                if (needsHeal) {
+                    viewModelScope.launch {
+                        val recovered = ensureReconnected(forceNewSession = false)
+                        if (recovered != null) {
+                            recoverErroredViews()
+                        }
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (_state.value.isConnected && activeConnectionSpec != null) {
+                    scheduleBackgroundReconnect()
+                }
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            connectivityCallback = callback
+        }
     }
 
     fun updateAddressInput(value: String) {
@@ -151,12 +215,14 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             performConnection(
-                displayAddress = if (parsedLink.cloudId.isNotBlank()) {
-                    CloudCrypto.formatCloudCodeDisplay(parsedLink.cloudId)
-                } else parsedLink.url,
-                pin = effectivePin,
-                cloudId = parsedLink.cloudId,
-                directUrl = parsedLink.url.takeUnless { it.startsWith("cloud://", ignoreCase = true) }.orEmpty()
+                ConnectionSpec(
+                    displayAddress = if (parsedLink.cloudId.isNotBlank()) {
+                        CloudCrypto.formatCloudCodeDisplay(parsedLink.cloudId)
+                    } else parsedLink.url,
+                    pin = effectivePin,
+                    cloudId = parsedLink.cloudId,
+                    directUrl = parsedLink.url.takeUnless { it.startsWith("cloud://", ignoreCase = true) }.orEmpty()
+                )
             )
             return
         }
@@ -174,81 +240,84 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         performConnection(
-            displayAddress = if (detectedCloudCode.isNotBlank()) {
-                CloudCrypto.formatCloudCodeDisplay(detectedCloudCode)
-            } else CloudApiClient.normalizeBaseUrl(trimmedInput),
-            pin = cleanPin,
-            cloudId = detectedCloudCode,
-            directUrl = effectiveDirectUrl
+            ConnectionSpec(
+                displayAddress = if (detectedCloudCode.isNotBlank()) {
+                    CloudCrypto.formatCloudCodeDisplay(detectedCloudCode)
+                } else CloudApiClient.normalizeBaseUrl(trimmedInput),
+                pin = cleanPin,
+                cloudId = detectedCloudCode,
+                directUrl = effectiveDirectUrl
+            )
         )
     }
 
-    private fun performConnection(
-        displayAddress: String,
-        pin: String,
-        cloudId: String,
-        directUrl: String
-    ) {
+    private suspend fun establishSession(spec: ConnectionSpec): Triple<CloudApiClient, ServerInfo, Pair<String, CloudBridgeHandle?>> {
+        if (spec.cloudId.isNotBlank()) {
+            val resolved = CloudClientConnector.connect(
+                cloudCode = spec.cloudId,
+                pin = spec.pin,
+                hintUrls = listOfNotNull(spec.directUrl.takeIf { it.isNotBlank() }),
+                directUrlTester = { candidateUrl, candidatePin ->
+                    val probeClient = CloudApiClient(
+                        baseUrl = candidateUrl,
+                        accessPin = candidatePin,
+                        context = appContext,
+                        connectTimeoutSec = 2L
+                    )
+                    probeClient.getServerInfo()
+                    true
+                }
+            )
+            val client = CloudApiClient(
+                baseUrl = resolved.httpBaseUrl,
+                accessPin = spec.pin,
+                context = appContext
+            )
+            val info = try {
+                client.getServerInfo()
+            } catch (e: Exception) {
+                runCatching { resolved.bridge?.close() }
+                throw e
+            }
+            return Triple(client, info, resolved.mode to resolved.bridge)
+        } else {
+            val client = CloudApiClient(
+                baseUrl = spec.directUrl,
+                accessPin = spec.pin,
+                context = appContext
+            )
+            val info = client.getServerInfo()
+            val mode = if (client.normalizedBaseUrl.startsWith("https://", ignoreCase = true)) {
+                "Relay HTTPS"
+            } else {
+                "Direct Wi-Fi/LAN"
+            }
+            return Triple(client, info, mode to null)
+        }
+    }
+
+    private fun performConnection(spec: ConnectionSpec) {
         viewModelScope.launch {
             _state.update { it.copy(isConnecting = true, connectError = null) }
+            autoReconnectLoopJob?.cancel()
             closeBridgeQuietly()
 
             try {
-                var finalClient: CloudApiClient? = null
-                var finalInfo: ServerInfo? = null
-                var finalMode = "Direct Wi-Fi/LAN"
+                val (finalClient, finalInfo, modeAndBridge) = establishSession(spec)
+                val (finalMode, newBridge) = modeAndBridge
 
-                if (cloudId.isNotBlank()) {
-                    // Smart Multi-Path: races direct LAN hint URLs first, then E2EE Cloud ID Tunnel!
-                    val resolved = CloudClientConnector.connect(
-                        cloudCode = cloudId,
-                        pin = pin,
-                        hintUrls = listOfNotNull(directUrl.takeIf { it.isNotBlank() }),
-                        directUrlTester = { candidateUrl, candidatePin ->
-                            val probeClient = CloudApiClient(
-                                baseUrl = candidateUrl,
-                                accessPin = candidatePin,
-                                context = appContext,
-                                connectTimeoutSec = 2L
-                            )
-                            probeClient.getServerInfo()
-                            true
-                        }
-                    )
-                    activeTunnelBridge = resolved.bridge
-                    val client = CloudApiClient(
-                        baseUrl = resolved.httpBaseUrl,
-                        accessPin = pin,
-                        context = appContext
-                    )
-                    finalInfo = client.getServerInfo()
-                    finalClient = client
-                    finalMode = resolved.mode
-                } else {
-                    val client = CloudApiClient(
-                        baseUrl = directUrl,
-                        accessPin = pin,
-                        context = appContext
-                    )
-                    finalInfo = client.getServerInfo()
-                    finalClient = client
-                    finalMode = if (client.normalizedBaseUrl.startsWith("https://", ignoreCase = true)) {
-                        "Relay HTTPS"
-                    } else {
-                        "Direct Wi-Fi/LAN"
-                    }
-                }
-
+                activeConnectionSpec = spec
+                activeTunnelBridge = newBridge
                 activeApiClient = finalClient
                 discoveryManager.stopDiscovery()
 
                 val updatedSaved = savedStore.save(
                     SavedServer(
-                        address = displayAddress,
-                        pin = pin,
+                        address = spec.displayAddress,
+                        pin = spec.pin,
                         deviceName = finalInfo.deviceName,
                         rootFolderName = finalInfo.rootFolderName,
-                        cloudId = cloudId
+                        cloudId = spec.cloudId
                     )
                 )
 
@@ -256,12 +325,16 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         isConnecting = false,
                         isConnected = true,
+                        isReconnecting = false,
+                        connectionLostMessage = null,
                         connectionMode = finalMode,
                         serverInfo = finalInfo,
                         savedServers = updatedSaved,
                         currentPath = "",
                         items = emptyList(),
-                        connectError = null
+                        connectError = null,
+                        browserError = null,
+                        thumbnailEpoch = it.thumbnailEpoch + 1
                     )
                 }
                 loadDirectory("")
@@ -284,32 +357,190 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun isRecoverableNetworkError(error: Throwable): Boolean {
+        if (error is CancellationException) return false
+        if (error is CloudAuthException) return false
+        if (error is CloudApiException) {
+            return error.code == 0 || error.code in listOf(408, 502, 503, 504)
+        }
+        return error is IOException
+    }
+
+    /**
+     * Single-flight connection healer: keeps isConnected = true, preserves currentPath and file list,
+     * and transparently rebuilds Direct LAN or E2EE Cloud Tunnel without kicking the user out!
+     */
+    private suspend fun ensureReconnected(forceNewSession: Boolean): CloudApiClient? {
+        val spec = activeConnectionSpec ?: return null
+        if (!_state.value.isConnected) return null
+
+        return reconnectMutex.withLock {
+            if (!_state.value.isConnected) return@withLock null
+
+            // Fast check: maybe another coroutine already healed the connection while we waited for the lock!
+            val currentClient = activeApiClient
+            val currentBridge = activeTunnelBridge
+            if (!forceNewSession && currentClient != null && (currentBridge == null || currentBridge.isAlive)) {
+                val pingOk = runCatching { currentClient.getServerInfo() }.isSuccess
+                if (pingOk) {
+                    autoReconnectLoopJob?.cancel()
+                    _state.update {
+                        it.copy(
+                            isReconnecting = false,
+                            connectionLostMessage = null,
+                            thumbnailEpoch = if (it.connectionLostMessage != null) it.thumbnailEpoch + 1 else it.thumbnailEpoch
+                        )
+                    }
+                    return@withLock currentClient
+                }
+            }
+
+            _state.update {
+                it.copy(
+                    isReconnecting = true,
+                    connectionLostMessage = "การเชื่อมต่อไม่เสถียร กำลังเชื่อมต่อใหม่อัตโนมัติ..."
+                )
+            }
+
+            return@withLock try {
+                closeBridgeQuietly()
+                val (newClient, newInfo, modeAndBridge) = establishSession(spec)
+                val (newMode, newBridge) = modeAndBridge
+
+                if (!_state.value.isConnected) {
+                    runCatching { newBridge?.close() }
+                    return@withLock null
+                }
+
+                activeTunnelBridge = newBridge
+                activeApiClient = newClient
+                autoReconnectLoopJob?.cancel()
+
+                _state.update { state ->
+                    val updatedStreamUrl = state.streamingItem?.let { newClient.buildStreamUrl(it.path) }
+                        ?: state.streamingUrl
+                    state.copy(
+                        isReconnecting = false,
+                        connectionLostMessage = null,
+                        connectionMode = newMode,
+                        serverInfo = newInfo,
+                        streamingUrl = updatedStreamUrl,
+                        thumbnailEpoch = state.thumbnailEpoch + 1
+                    )
+                }
+                newClient
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                val msg = if (e is CloudAuthException) {
+                    "รหัส PIN บนเครื่อง Server เปลี่ยนไป กรุณาเชื่อมต่อใหม่"
+                } else {
+                    "การเชื่อมต่อขาดหาย — ระบบกำลังรอเน็ตและเชื่อมต่อใหม่อัตโนมัติ"
+                }
+                _state.update {
+                    it.copy(
+                        isReconnecting = false,
+                        connectionLostMessage = msg
+                    )
+                }
+                if (e !is CloudAuthException) {
+                    scheduleBackgroundReconnect()
+                }
+                null
+            }
+        }
+    }
+
+    private fun scheduleBackgroundReconnect() {
+        if (!_state.value.isConnected || activeConnectionSpec == null) return
+        if (autoReconnectLoopJob?.isActive == true) return
+        autoReconnectLoopJob = viewModelScope.launch {
+            while (isActive && _state.value.isConnected) {
+                delay(5000L)
+                if (!_state.value.isConnected) break
+                val needsHeal = activeTunnelBridge?.isAlive == false ||
+                    _state.value.connectionLostMessage != null ||
+                    _state.value.browserError != null
+                if (!needsHeal) break
+                val recovered = ensureReconnected(forceNewSession = false)
+                if (recovered != null) {
+                    recoverErroredViews()
+                    break
+                }
+            }
+        }
+    }
+
+    private fun recoverErroredViews() {
+        val snap = _state.value
+        if (snap.browserError != null || (snap.items.isEmpty() && !snap.isLoadingFiles)) {
+            loadDirectory(snap.currentPath)
+        }
+        if (snap.previewItem != null && snap.previewContent is PreviewContent.Error) {
+            openPreview(snap.previewItem)
+        }
+    }
+
+    fun manualReconnect() {
+        viewModelScope.launch {
+            val recovered = ensureReconnected(forceNewSession = true)
+            if (recovered != null) {
+                recoverErroredViews()
+            }
+        }
+    }
+
+    private suspend fun <T> withAutoReconnect(action: suspend (CloudApiClient) -> T): T {
+        var client = activeApiClient
+        if (client == null || (activeTunnelBridge != null && activeTunnelBridge?.isAlive == false)) {
+            client = ensureReconnected(forceNewSession = true)
+                ?: throw IOException("การเชื่อมต่อขาดหาย กรุณากดลองใหม่อีกครั้ง")
+        }
+        return try {
+            val result = action(client)
+            if (_state.value.connectionLostMessage != null) {
+                _state.update { it.copy(connectionLostMessage = null, isReconnecting = false) }
+            }
+            result
+        } catch (e: Exception) {
+            if (!isRecoverableNetworkError(e)) throw e
+            val recovered = ensureReconnected(forceNewSession = true) ?: throw e
+            action(recovered)
+        }
+    }
+
     fun loadDirectory(path: String) {
-        val client = activeApiClient ?: return
+        if (!_state.value.isConnected) return
         loadDirJob?.cancel()
         loadDirJob = viewModelScope.launch {
             _state.update { it.copy(isLoadingFiles = true, browserError = null) }
-            runCatching { client.listFiles(path) }
+            runCatching { withAutoReconnect { client -> client.listFiles(path) } }
                 .onSuccess { resp ->
                     _state.update {
                         it.copy(
                             currentPath = resp.path,
                             items = resp.items,
-                            isLoadingFiles = false
+                            isLoadingFiles = false,
+                            browserError = null,
+                            connectionLostMessage = null
                         )
                     }
                 }
                 .onFailure { e ->
-                    if (e !is kotlinx.coroutines.CancellationException) {
+                    if (e !is CancellationException) {
                         _state.update {
                             it.copy(
                                 isLoadingFiles = false,
-                                browserError = e.message ?: "โหลดรายชื่อไฟล์ไม่สำเร็จ"
+                                browserError = e.message ?: "โหลดรายชื่อไฟล์ไม่สำเร็จ กดลองใหม่เพื่อโหลดอีกครั้ง"
                             )
                         }
                     }
                 }
         }
+    }
+
+    fun refreshCurrentDirectory() {
+        _state.update { it.copy(thumbnailEpoch = it.thumbnailEpoch + 1) }
+        loadDirectory(_state.value.currentPath)
     }
 
     fun navigateUp() {
@@ -319,7 +550,24 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     suspend fun fetchThumbnail(path: String): Bitmap? {
-        return activeApiClient?.fetchThumbnail(path)
+        if (!_state.value.isConnected || _state.value.isReconnecting) return null
+        if (activeTunnelBridge?.isAlive == false) {
+            scheduleBackgroundReconnect()
+            return null
+        }
+        val client = activeApiClient ?: return null
+        return thumbnailSemaphore.withPermit {
+            if (!_state.value.isConnected || activeTunnelBridge?.isAlive == false) return@withPermit null
+            try {
+                client.fetchThumbnail(path, maxDim = 160)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (isRecoverableNetworkError(e)) {
+                    scheduleBackgroundReconnect()
+                }
+                null
+            }
+        }
     }
 
     fun getStreamHttpClient(): OkHttpClient? = activeApiClient?.streamHttpClient
@@ -327,17 +575,37 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     fun getStreamAuthHeaders(): Map<String, String> = activeApiClient?.defaultAuthHeaders().orEmpty()
 
     fun openMediaStream(item: CloudItem) {
-        val client = activeApiClient ?: return
         previewJob?.cancel()
-        val url = client.buildStreamUrl(item.path)
-        _state.update {
-            it.copy(
-                previewItem = null,
-                previewImageIndex = -1,
-                previewImageTotal = 0,
-                streamingItem = item,
-                streamingUrl = url
-            )
+        viewModelScope.launch {
+            var client = activeApiClient
+            if (client == null || activeTunnelBridge?.isAlive == false) {
+                client = ensureReconnected(forceNewSession = true) ?: activeApiClient
+            }
+            val url = client?.buildStreamUrl(item.path).orEmpty()
+            _state.update {
+                it.copy(
+                    previewItem = null,
+                    previewImageIndex = -1,
+                    previewImageTotal = 0,
+                    streamingItem = item,
+                    streamingUrl = url,
+                    streamRetryNonce = it.streamRetryNonce + 1
+                )
+            }
+        }
+    }
+
+    fun retryMediaStream() {
+        val item = _state.value.streamingItem ?: return
+        viewModelScope.launch {
+            val client = ensureReconnected(forceNewSession = true) ?: activeApiClient
+            val url = client?.buildStreamUrl(item.path).orEmpty()
+            _state.update {
+                it.copy(
+                    streamingUrl = url,
+                    streamRetryNonce = it.streamRetryNonce + 1
+                )
+            }
         }
     }
 
@@ -346,7 +614,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openPreview(item: CloudItem) {
-        val client = activeApiClient ?: return
+        if (!_state.value.isConnected) return
         previewJob?.cancel()
 
         val isImage = CloudProtocol.isImageMime(item.mimeType, item.name)
@@ -367,7 +635,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         }
         previewJob = viewModelScope.launch {
             if (isImage) {
-                runCatching { client.fetchImagePreview(item.path) }
+                runCatching { withAutoReconnect { client -> client.fetchImagePreview(item.path) } }
                     .onSuccess { bmp ->
                         _state.update { state ->
                             if (state.previewItem?.path != item.path) return@update state
@@ -384,11 +652,15 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                         if (e is CancellationException) return@onFailure
                         _state.update { state ->
                             if (state.previewItem?.path != item.path) return@update state
-                            state.copy(previewContent = PreviewContent.Error(e.message ?: "โหลดรูปไม่สำเร็จ"))
+                            state.copy(
+                                previewContent = PreviewContent.Error(
+                                    e.message ?: "โหลดรูปไม่สำเร็จ กรุณากดลองใหม่อีกครั้ง"
+                                )
+                            )
                         }
                     }
             } else {
-                runCatching { client.fetchTextPreview(item.path) }
+                runCatching { withAutoReconnect { client -> client.fetchTextPreview(item.path) } }
                     .onSuccess { txt ->
                         _state.update { state ->
                             if (state.previewItem?.path != item.path) return@update state
@@ -399,11 +671,20 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                         if (e is CancellationException) return@onFailure
                         _state.update { state ->
                             if (state.previewItem?.path != item.path) return@update state
-                            state.copy(previewContent = PreviewContent.Error(e.message ?: "อ่านไฟล์ไม่สำเร็จ"))
+                            state.copy(
+                                previewContent = PreviewContent.Error(
+                                    e.message ?: "อ่านไฟล์ไม่สำเร็จ กรุณากดลองใหม่อีกครั้ง"
+                                )
+                            )
                         }
                     }
             }
         }
+    }
+
+    fun retryPreview() {
+        val current = _state.value.previewItem ?: return
+        openPreview(current)
     }
 
     fun openAdjacentImage(delta: Int) {
@@ -427,15 +708,17 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun downloadItemToPublic(item: CloudItem, onToast: (String) -> Unit) {
-        val client = activeApiClient ?: return
+        if (!_state.value.isConnected) return
         viewModelScope.launch {
             _state.update {
                 it.copy(transferProgress = TransferProgress("กำลังดาวน์โหลด ${item.name}...", 0L, item.size))
             }
             runCatching {
-                client.downloadToPublicDownloads(appContext, item) { done, total ->
-                    _state.update {
-                        it.copy(transferProgress = TransferProgress("กำลังดาวน์โหลด ${item.name}...", done, total))
+                withAutoReconnect { client ->
+                    client.downloadToPublicDownloads(appContext, item) { done, total ->
+                        _state.update {
+                            it.copy(transferProgress = TransferProgress("กำลังดาวน์โหลด ${item.name}...", done, total))
+                        }
                     }
                 }
             }.onSuccess { savedPath ->
@@ -449,15 +732,17 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun downloadItemForOpenWith(item: CloudItem, onReady: (File, CloudItem) -> Unit, onError: (String) -> Unit) {
-        val client = activeApiClient ?: return
+        if (!_state.value.isConnected) return
         viewModelScope.launch {
             _state.update {
                 it.copy(transferProgress = TransferProgress("กำลังเตรียมเปิด ${item.name}...", 0L, item.size))
             }
             runCatching {
-                client.downloadToCache(appContext, item) { done, total ->
-                    _state.update {
-                        it.copy(transferProgress = TransferProgress("กำลังโหลด ${item.name}...", done, total))
+                withAutoReconnect { client ->
+                    client.downloadToCache(appContext, item) { done, total ->
+                        _state.update {
+                            it.copy(transferProgress = TransferProgress("กำลังโหลด ${item.name}...", done, total))
+                        }
                     }
                 }
             }.onSuccess { cachedFile ->
@@ -471,16 +756,18 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun uploadPickedUri(pickedUri: Uri, onToast: (String) -> Unit) {
-        val client = activeApiClient ?: return
+        if (!_state.value.isConnected) return
         val targetFolder = _state.value.currentPath
         viewModelScope.launch {
             _state.update {
                 it.copy(transferProgress = TransferProgress("กำลังอัปโหลดไฟล์ขึ้นคลาวด์...", 0L, -1L))
             }
             runCatching {
-                client.uploadUri(appContext, targetFolder, pickedUri) { done, total ->
-                    _state.update {
-                        it.copy(transferProgress = TransferProgress("กำลังอัปโหลดไฟล์...", done, total))
+                withAutoReconnect { client ->
+                    client.uploadUri(appContext, targetFolder, pickedUri) { done, total ->
+                        _state.update {
+                            it.copy(transferProgress = TransferProgress("กำลังอัปโหลดไฟล์...", done, total))
+                        }
                     }
                 }
             }.onSuccess { uploaded ->
@@ -495,10 +782,10 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun createFolder(folderName: String, onToast: (String) -> Unit) {
-        val client = activeApiClient ?: return
+        if (!_state.value.isConnected) return
         val targetFolder = _state.value.currentPath
         viewModelScope.launch {
-            runCatching { client.createFolder(targetFolder, folderName) }
+            runCatching { withAutoReconnect { client -> client.createFolder(targetFolder, folderName) } }
                 .onSuccess {
                     onToast("สร้างโฟลเดอร์ $folderName แล้ว")
                     loadDirectory(targetFolder)
@@ -510,10 +797,10 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteItem(item: CloudItem, onToast: (String) -> Unit) {
-        val client = activeApiClient ?: return
+        if (!_state.value.isConnected) return
         val targetFolder = _state.value.currentPath
         viewModelScope.launch {
-            runCatching { client.deleteItem(item.path) }
+            runCatching { withAutoReconnect { client -> client.deleteItem(item.path) } }
                 .onSuccess {
                     onToast("ลบ ${item.name} แล้ว")
                     loadDirectory(targetFolder)
@@ -525,13 +812,17 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun disconnect() {
+        autoReconnectLoopJob?.cancel()
         loadDirJob?.cancel()
         previewJob?.cancel()
+        activeConnectionSpec = null
         activeApiClient = null
         closeBridgeQuietly()
         _state.update {
             it.copy(
                 isConnected = false,
+                isReconnecting = false,
+                connectionLostMessage = null,
                 connectionMode = "",
                 serverInfo = null,
                 currentPath = "",
@@ -554,6 +845,12 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        autoReconnectLoopJob?.cancel()
+        connectivityCallback?.let { cb ->
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        connectivityCallback = null
         closeBridgeQuietly()
         discoveryManager.release()
         super.onCleared()

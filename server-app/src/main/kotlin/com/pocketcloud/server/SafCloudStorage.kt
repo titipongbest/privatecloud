@@ -3,7 +3,10 @@ package com.pocketcloud.server
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.Point
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import com.pocketcloud.shared.CloudItem
@@ -12,11 +15,52 @@ import com.pocketcloud.shared.CloudStorage
 import com.pocketcloud.shared.OpenFileResult
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 class SafCloudStorage(
     private val context: Context,
     private val rootTreeUri: Uri
 ) : CloudStorage {
+
+    private data class CachedDoc(
+        val doc: ResolvedDoc,
+        val cachedAtMs: Long
+    )
+
+    // O(1) cache mapping normalized relativePath -> ResolvedDoc so 2,000+ file SD-card folders
+    // don't re-scan every SAF cursor row on every thumbnail / preview request.
+    private val pathCache = ConcurrentHashMap<String, CachedDoc>()
+    private val cacheTtlMs = 5 * 60_000L
+    private val maxCacheEntries = 12_000
+
+    private fun getCachedDoc(relativePath: String): ResolvedDoc? {
+        val entry = pathCache[relativePath] ?: return null
+        if (System.currentTimeMillis() - entry.cachedAtMs > cacheTtlMs) {
+            pathCache.remove(relativePath)
+            return null
+        }
+        return entry.doc
+    }
+
+    private fun putCachedDoc(relativePath: String, doc: ResolvedDoc) {
+        if (pathCache.size >= maxCacheEntries) {
+            pathCache.clear()
+        }
+        pathCache[relativePath] = CachedDoc(doc, System.currentTimeMillis())
+    }
+
+    private fun invalidatePath(relativePath: String) {
+        pathCache.remove(relativePath)
+        val prefix = if (relativePath.isBlank()) "" else "$relativePath/"
+        if (prefix.isNotEmpty()) {
+            val iter = pathCache.keys.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().startsWith(prefix)) {
+                    iter.remove()
+                }
+            }
+        }
+    }
 
     private fun rootDoc(): DocumentFile? =
         runCatching { DocumentFile.fromTreeUri(context, rootTreeUri) }.getOrNull()
@@ -26,10 +70,13 @@ class SafCloudStorage(
     }
 
     /**
-     * Resolves a relative path using fast single-cursor DocumentsContract queries per segment
-     * instead of slow DocumentFile.findFile() N+1 IPC loops.
+     * Resolves a relative path using O(1) pathCache first, falling back to single-cursor
+     * DocumentsContract queries per segment instead of slow DocumentFile.findFile() N+1 IPC loops.
      */
-    private fun resolveDocumentUri(relativePath: String): ResolvedDoc? {
+    private fun resolveDocumentUri(relativePath: String, bypassCache: Boolean = false): ResolvedDoc? {
+        if (!bypassCache) {
+            getCachedDoc(relativePath)?.let { return it }
+        }
         val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(rootTreeUri) }.getOrNull()
             ?: return resolveFallback(relativePath)
         var currentDocId = rootDocId
@@ -40,11 +87,30 @@ class SafCloudStorage(
 
         if (relativePath.isBlank()) {
             val uri = DocumentsContract.buildDocumentUriUsingTree(rootTreeUri, currentDocId)
-            return ResolvedDoc(uri, currentDocId, currentName, true, 0L, 0L, currentMime)
+            val resolved = ResolvedDoc(uri, currentDocId, currentName, true, 0L, 0L, currentMime)
+            putCachedDoc("", resolved)
+            return resolved
         }
 
         val segments = relativePath.split('/').filter { it.isNotBlank() }
-        for (segment in segments) {
+        var startIdx = 0
+        // Fast-path: check if parent folder is already cached so we skip scanning parent segments!
+        if (!bypassCache && segments.size > 1) {
+            for (i in segments.size - 1 downTo 1) {
+                val ancestorPath = segments.take(i).joinToString("/")
+                val cachedAncestor = getCachedDoc(ancestorPath)
+                if (cachedAncestor != null && cachedAncestor.isDirectory && cachedAncestor.documentId.isNotBlank()) {
+                    currentDocId = cachedAncestor.documentId
+                    currentName = cachedAncestor.name
+                    currentMime = cachedAncestor.mimeType
+                    startIdx = i
+                    break
+                }
+            }
+        }
+
+        for (segIdx in startIdx until segments.size) {
+            val segment = segments[segIdx]
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(rootTreeUri, currentDocId)
             var matched = false
             val projection = arrayOf(
@@ -92,7 +158,7 @@ class SafCloudStorage(
             currentMime.isNotBlank() -> currentMime
             else -> CloudProtocol.guessMimeType(currentName)
         }
-        return ResolvedDoc(
+        val resolved = ResolvedDoc(
             uri = docUri,
             documentId = currentDocId,
             name = currentName,
@@ -101,6 +167,8 @@ class SafCloudStorage(
             lastModified = currentModified,
             mimeType = effectiveMime
         )
+        putCachedDoc(relativePath, resolved)
+        return resolved
     }
 
     private fun resolveFallback(relativePath: String): ResolvedDoc? {
@@ -117,7 +185,7 @@ class SafCloudStorage(
         } else {
             current.type?.takeIf { it.isNotBlank() } ?: CloudProtocol.guessMimeType(name)
         }
-        return ResolvedDoc(
+        val resolved = ResolvedDoc(
             uri = current.uri,
             documentId = runCatching { DocumentsContract.getDocumentId(current.uri) }.getOrDefault(""),
             name = name,
@@ -126,6 +194,8 @@ class SafCloudStorage(
             lastModified = current.lastModified(),
             mimeType = mime
         )
+        putCachedDoc(relativePath, resolved)
+        return resolved
     }
 
     private data class ResolvedDoc(
@@ -163,6 +233,7 @@ class SafCloudStorage(
             val fastList = runCatching {
                 val items = mutableListOf<CloudItem>()
                 context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                     val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                     val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
                     val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
@@ -170,6 +241,7 @@ class SafCloudStorage(
                     while (cursor.moveToNext()) {
                         val name = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else continue
                         if (name.isBlank() || name.startsWith(".pocketcloud_tmp_")) continue
+                        val childDocId = if (idIdx >= 0 && !cursor.isNull(idIdx)) cursor.getString(idIdx) else ""
                         val rawMime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) cursor.getString(mimeIdx) else ""
                         val isDir = rawMime == DocumentsContract.Document.MIME_TYPE_DIR
                         val size = if (!isDir && sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
@@ -179,6 +251,13 @@ class SafCloudStorage(
                             isDir -> "inode/directory"
                             rawMime.isNotBlank() -> rawMime
                             else -> CloudProtocol.guessMimeType(name)
+                        }
+                        if (childDocId.isNotBlank()) {
+                            val childUri = DocumentsContract.buildDocumentUriUsingTree(rootTreeUri, childDocId)
+                            putCachedDoc(
+                                itemPath,
+                                ResolvedDoc(childUri, childDocId, name, isDir, size, mod, mime)
+                            )
                         }
                         items.add(
                             CloudItem(
@@ -229,9 +308,16 @@ class SafCloudStorage(
     }
 
     override fun openInputStream(relativePath: String): OpenFileResult? {
-        val target = resolveDocumentUri(relativePath) ?: return null
+        var target = resolveDocumentUri(relativePath) ?: return null
         if (target.isDirectory) return null
-        val input = runCatching { context.contentResolver.openInputStream(target.uri) }.getOrNull() ?: return null
+        var input = runCatching { context.contentResolver.openInputStream(target.uri) }.getOrNull()
+        if (input == null) {
+            // Cache entry might be stale if file was recreated on disk — retry fresh SAF lookup once
+            invalidatePath(relativePath)
+            target = resolveDocumentUri(relativePath, bypassCache = true) ?: return null
+            if (target.isDirectory) return null
+            input = runCatching { context.contentResolver.openInputStream(target.uri) }.getOrNull() ?: return null
+        }
         val actualSize = if (target.size > 0L) {
             target.size
         } else {
@@ -249,7 +335,7 @@ class SafCloudStorage(
 
     override fun createThumbnailJpeg(relativePath: String, maxDimension: Int): ByteArray? {
         return try {
-            val target = resolveDocumentUri(relativePath) ?: return null
+            var target = resolveDocumentUri(relativePath) ?: return null
             if (target.isDirectory) return null
 
             if (CloudProtocol.isVideoMime(target.mimeType, target.name)) {
@@ -257,28 +343,42 @@ class SafCloudStorage(
             }
             if (!CloudProtocol.isImageMime(target.mimeType, target.name)) return null
 
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(target.uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            } ?: return null
-
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-            var sampleSize = 1
-            while (bounds.outWidth / sampleSize > maxDimension * 2 ||
-                bounds.outHeight / sampleSize > maxDimension * 2
-            ) {
-                sampleSize *= 2
+            // Fast-path for list thumbnails: try Android SAF provider's native thumbnail first (EXIF/micro cache!)
+            if (maxDimension <= 360) {
+                val nativeThumb = runCatching {
+                    DocumentsContract.getDocumentThumbnail(
+                        context.contentResolver,
+                        target.uri,
+                        Point(maxDimension, maxDimension),
+                        null
+                    )
+                }.getOrNull()
+                if (nativeThumb != null) {
+                    val scaled = scaleBitmapIfNeeded(nativeThumb, maxDimension)
+                    val out = ByteArrayOutputStream()
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
+                    if (scaled !== nativeThumb) scaled.recycle()
+                    nativeThumb.recycle()
+                    val bytes = out.toByteArray()
+                    if (bytes.isNotEmpty()) return bytes
+                }
             }
 
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val decoded = context.contentResolver.openInputStream(target.uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            // Decode with BitmapFactory (fast, low-memory) or ImageDecoder fallback (HEIC/WebP/EXIF)
+            val decoded = decodeImageSafely(target.uri, maxDimension) ?: run {
+                // Retry once bypassing cache in case document URI went stale
+                invalidatePath(relativePath)
+                target = resolveDocumentUri(relativePath, bypassCache = true) ?: return null
+                decodeImageSafely(target.uri, maxDimension)
             } ?: return null
 
             val scaled = scaleBitmapIfNeeded(decoded, maxDimension)
             val out = ByteArrayOutputStream()
-            val quality = if (maxDimension > 600) 86 else 80
+            val quality = when {
+                maxDimension <= 360 -> 72
+                maxDimension <= 600 -> 78
+                else -> 84
+            }
             scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
             if (scaled !== decoded) {
                 scaled.recycle()
@@ -287,8 +387,49 @@ class SafCloudStorage(
             out.toByteArray()
         } catch (_: OutOfMemoryError) {
             null
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun decodeImageSafely(uri: Uri, maxDimension: Int): Bitmap? {
+        // On Android 9+ (API 28+), ImageDecoder handles EXIF orientation, HEIC, WebP, progressive JPEG cleanly
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val fromDecoder = runCatching {
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    if (w > maxDimension || h > maxDimension) {
+                        val ratio = minOf(maxDimension.toFloat() / w, maxDimension.toFloat() / h)
+                        decoder.setTargetSize(
+                            (w * ratio).toInt().coerceAtLeast(1),
+                            (h * ratio).toInt().coerceAtLeast(1)
+                        )
+                    }
+                }
+            }.getOrNull()
+            if (fromDecoder != null) return fromDecoder
+        }
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        } ?: return null
+
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > maxDimension * 2 ||
+            bounds.outHeight / sampleSize > maxDimension * 2
+        ) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
         }
     }
 
@@ -359,6 +500,7 @@ class SafCloudStorage(
         }
 
         if (createdUri.toString().isBlank()) return null
+        invalidatePath(fullPath)
 
         return CloudItem(
             name = name,
@@ -379,12 +521,13 @@ class SafCloudStorage(
         val parent = resolveDocumentUri(parentRelativePath) ?: return null
         if (!parent.isDirectory) return null
         val fullPath = if (parentRelativePath.isBlank()) name else "$parentRelativePath/$name"
+        invalidatePath(fullPath)
 
         // Use application/octet-stream when filename already has an extension so Android's
         // ExternalStorageProvider preserves exact filenames like script.sh or README.md
         val createMime = if (name.contains('.')) "application/octet-stream" else mimeType
 
-        val existing = resolveDocumentUri(fullPath)
+        val existing = resolveDocumentUri(fullPath, bypassCache = true)
         if (existing != null && !existing.isDirectory) {
             // Stage upload to a temporary SAF document first so an interrupted upload never destroys existing file
             val tmpName = ".pocketcloud_tmp_${System.currentTimeMillis()}_$name"
@@ -403,6 +546,7 @@ class SafCloudStorage(
                     DocumentsContract.renameDocument(context.contentResolver, tmpUri, name)
                 }.getOrNull()
                 if (renamedUri != null) {
+                    invalidatePath(fullPath)
                     return CloudItem(
                         name = name,
                         path = fullPath,
@@ -424,6 +568,7 @@ class SafCloudStorage(
                     } finally {
                         runCatching { DocumentsContract.deleteDocument(context.contentResolver, tmpUri) }
                     }
+                    invalidatePath(fullPath)
                     return CloudItem(
                         name = name,
                         path = fullPath,
@@ -447,6 +592,7 @@ class SafCloudStorage(
             runCatching { DocumentsContract.deleteDocument(context.contentResolver, createdUri) }
             throw t
         }
+        invalidatePath(fullPath)
 
         return CloudItem(
             name = name,
@@ -468,6 +614,7 @@ class SafCloudStorage(
 
     override fun delete(relativePath: String): Boolean {
         val target = resolveDocumentUri(relativePath) ?: return false
+        invalidatePath(relativePath)
         return runCatching {
             DocumentsContract.deleteDocument(context.contentResolver, target.uri)
         }.getOrElse {

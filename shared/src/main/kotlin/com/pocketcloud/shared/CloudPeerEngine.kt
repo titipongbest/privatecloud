@@ -68,11 +68,15 @@ internal data class ServerWelcomePayload(
 
 class CloudAuthException(message: String) : IOException(message)
 
+interface CloudBridgeHandle : Closeable {
+    val isAlive: Boolean
+}
+
 data class CloudResolvedConnection(
     val httpBaseUrl: String,
     val mode: String,
     val deviceName: String = "",
-    val bridge: Closeable? = null
+    val bridge: CloudBridgeHandle? = null
 )
 
 /**
@@ -97,6 +101,7 @@ internal class EncryptedPubSubTunnel(
         const val INNER_BINARY: Byte = 0x11
 
         private const val MAX_WINDOW = 8
+        private const val MAX_OFFLINE_GRACE_MS = 65_000L
     }
 
     private data class InFlightPacket(
@@ -107,6 +112,8 @@ internal class EncryptedPubSubTunnel(
     )
 
     private val closed = AtomicBoolean(false)
+    val isClosed: Boolean get() = closed.get()
+
     private val nextTxSeq = AtomicInteger(1)
     private val unacked = ConcurrentHashMap<Int, InFlightPacket>()
     private val sendMutex = Mutex()
@@ -127,12 +134,34 @@ internal class EncryptedPubSubTunnel(
             }
         }
         scope.launch {
+            var offlineSinceMs = 0L
             while (isActive && !closed.get()) {
                 delay(700)
                 val now = System.currentTimeMillis()
-                for ((seq, pkt) in unacked) {
+                if (!broker.isConnected) {
+                    if (offlineSinceMs == 0L) {
+                        offlineSinceMs = now
+                    } else if (now - offlineSinceMs >= MAX_OFFLINE_GRACE_MS) {
+                        close()
+                        break
+                    }
+                    continue
+                }
+
+                // Broker just recovered from offline: burst-resend unacked packets without burning retry budget
+                val justReconnected = offlineSinceMs != 0L
+                if (justReconnected) {
+                    offlineSinceMs = 0L
+                    for ((_, pkt) in unacked) {
+                        pkt.sentAtMs = now
+                        broker.publish(txTopic, pkt.encryptedWire)
+                    }
+                    continue
+                }
+
+                for ((_, pkt) in unacked) {
                     if (now - pkt.sentAtMs >= 1400L) {
-                        if (pkt.retries >= 15) {
+                        if (pkt.retries >= 25) {
                             close()
                             break
                         }
@@ -792,7 +821,7 @@ internal class LocalLoopbackHttpBridge(
     sessionId: String,
     private val broker: CloudPubSubBroker,
     secretKey: SecretKey
-) : Closeable {
+) : CloudBridgeHandle {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var serverSocket: ServerSocket? = null
@@ -814,6 +843,9 @@ internal class LocalLoopbackHttpBridge(
         onFrame = { type, bytes -> handleServerFrame(type, bytes) },
         onClosed = { abortAllPending("Cloud tunnel disconnected") }
     )
+
+    override val isAlive: Boolean
+        get() = !closed.get() && !tunnel.isClosed && serverSocket?.isClosed == false
 
     val localPort: Int
         get() = serverSocket?.localPort ?: 0
@@ -867,6 +899,19 @@ internal class LocalLoopbackHttpBridge(
                 if (colon > 0) {
                     headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
                 }
+            }
+
+            if (tunnel.isClosed) {
+                val body = """{"ok":false,"message":"การเชื่อมต่อ Cloud Tunnel ขาดหาย กำลังเชื่อมต่อใหม่"}"""
+                    .toByteArray(StandardCharsets.UTF_8)
+                val hdr = "HTTP/1.1 503 Service Unavailable\r\n" +
+                    "Content-Type: application/json; charset=utf-8\r\n" +
+                    "Content-Length: ${body.size}\r\n" +
+                    "Connection: close\r\n\r\n"
+                output.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+                output.write(body)
+                output.flush()
+                return
             }
 
             if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {

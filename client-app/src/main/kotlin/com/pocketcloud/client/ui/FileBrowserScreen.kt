@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -82,6 +83,7 @@ import androidx.compose.ui.unit.sp
 import com.pocketcloud.shared.CloudItem
 import com.pocketcloud.shared.CloudProtocol
 import com.pocketcloud.shared.ServerInfo
+import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -100,12 +102,17 @@ fun FileBrowserScreen(
     currentPath: String,
     items: List<CloudItem>,
     isLoading: Boolean,
+    isReconnecting: Boolean,
+    connectionLostMessage: String?,
+    thumbnailEpoch: Int,
     errorMessage: String?,
     transferProgress: TransferProgress?,
     onLoadThumbnail: suspend (String) -> Bitmap?,
     onNavigateToPath: (String) -> Unit,
     onNavigateUp: () -> Unit,
     onRefresh: () -> Unit,
+    onReconnectNow: () -> Unit,
+    onRetryLoadDirectory: () -> Unit,
     onItemClick: (CloudItem) -> Unit,
     onDownloadItem: (CloudItem) -> Unit,
     onOpenWithItem: (CloudItem) -> Unit,
@@ -122,7 +129,7 @@ fun FileBrowserScreen(
     var confirmDeleteItem by remember { mutableStateOf<CloudItem?>(null) }
 
     val thumbnails = remember { mutableStateMapOf<String, Bitmap>() }
-    val failedThumbnails = remember { mutableStateMapOf<String, Boolean>() }
+    val failedInEpoch = remember { mutableStateMapOf<String, Int>() }
     val dateFormatter = remember {
         DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").withZone(ZoneId.systemDefault())
     }
@@ -130,6 +137,10 @@ fun FileBrowserScreen(
     LaunchedEffect(currentPath) {
         searchQuery = ""
         showSearch = false
+    }
+
+    LaunchedEffect(thumbnailEpoch) {
+        failedInEpoch.clear()
     }
 
     val filteredItems = remember(items, searchQuery) {
@@ -288,13 +299,75 @@ fun FileBrowserScreen(
                 }
             }
 
+            if (isReconnecting || !connectionLostMessage.isNullOrBlank()) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF3C7)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        if (isReconnecting) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.5.dp,
+                                color = Color(0xFFB45309),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                Icons.Rounded.WifiOff,
+                                contentDescription = null,
+                                tint = Color(0xFFB45309),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = connectionLostMessage ?: "กำลังเชื่อมต่อใหม่อัตโนมัติ...",
+                            color = Color(0xFF78350F),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!isReconnecting) {
+                            TextButton(onClick = onReconnectNow) {
+                                Text("เชื่อมต่อใหม่", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+
             if (!errorMessage.isNullOrBlank()) {
-                Text(
-                    text = errorMessage,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onRetryLoadDirectory) {
+                            Text("ลองใหม่", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
             }
 
             Box(modifier = Modifier.fillMaxSize()) {
@@ -333,16 +406,25 @@ fun FileBrowserScreen(
                                     CloudProtocol.isImageMime(item.mimeType, item.name) ||
                                         CloudProtocol.isVideoMime(item.mimeType, item.name)
                                     )
-                                if (supportsThumbnail && !thumbnails.containsKey(cacheKey) && !failedThumbnails.containsKey(cacheKey)) {
-                                    LaunchedEffect(cacheKey) {
-                                        val bmp = onLoadThumbnail(item.path)
-                                        if (bmp != null) {
-                                            if (thumbnails.size >= 120) {
+                                if (supportsThumbnail &&
+                                    !thumbnails.containsKey(cacheKey) &&
+                                    failedInEpoch[cacheKey] != thumbnailEpoch
+                                ) {
+                                    LaunchedEffect(cacheKey, thumbnailEpoch) {
+                                        var loaded: Bitmap? = null
+                                        for (attempt in 0 until 2) {
+                                            loaded = onLoadThumbnail(item.path)
+                                            if (loaded != null) break
+                                            if (attempt == 0) delay(700L)
+                                        }
+                                        if (loaded != null) {
+                                            if (thumbnails.size >= 200) {
                                                 thumbnails.keys.firstOrNull()?.let { thumbnails.remove(it) }
                                             }
-                                            thumbnails[cacheKey] = bmp
+                                            thumbnails[cacheKey] = loaded
+                                            failedInEpoch.remove(cacheKey)
                                         } else {
-                                            failedThumbnails[cacheKey] = true
+                                            failedInEpoch[cacheKey] = thumbnailEpoch
                                         }
                                     }
                                 }

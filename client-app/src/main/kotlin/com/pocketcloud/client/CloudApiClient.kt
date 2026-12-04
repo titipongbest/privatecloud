@@ -141,16 +141,27 @@ class CloudApiClient(
         }
     }
 
-    suspend fun fetchThumbnail(relativePath: String, maxDim: Int = 320): Bitmap? = withContext(Dispatchers.IO) {
+    private val thumbnailHttpClient: OkHttpClient by lazy {
+        okHttp.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
+            .build()
+    }
+
+    suspend fun fetchThumbnail(relativePath: String, maxDim: Int = 160): Bitmap? = withContext(Dispatchers.IO) {
         val encoded = CloudProtocol.urlEncode(relativePath)
         val req = requestBuilder("/api/thumbnail?path=$encoded&size=$maxDim").get().build()
-        runCatching {
-            okHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val bytes = resp.body?.bytes() ?: return@use null
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val client = if (maxDim <= 360) thumbnailHttpClient else okHttp
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 404 || resp.code == 415 || resp.code == 400) {
+                return@use null
             }
-        }.getOrNull()
+            if (!resp.isSuccessful) {
+                throw parseError(resp.code, resp.body?.string())
+            }
+            val bytes = resp.body?.bytes() ?: return@use null
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }
     }
 
     suspend fun fetchTextPreview(relativePath: String, maxBytes: Int = 256 * 1024): String =
@@ -179,11 +190,12 @@ class CloudApiClient(
         }
 
     suspend fun fetchImagePreview(relativePath: String): Bitmap? = withContext(Dispatchers.IO) {
-        // Request server-downsampled 1440px JPEG preview first (prevents 200MB Bitmap OOM & fast over Cloud Tunnel!)
+        // Request server-downsampled 1440px JPEG preview first (prevents OOM & fast over Cloud Tunnel!).
+        // Propagates network/503 errors so ClientViewModel can automatically reconnect & retry!
         val fastPreview = fetchThumbnail(relativePath, maxDim = 1440)
         if (fastPreview != null) return@withContext fastPreview
 
-        // Fallback: stream to temp file and decode with safe inSampleSize <= 1920px
+        // Fallback (only if server returned 404/415 for thumbnail): download and decode with safe inSampleSize <= 1920px
         val encoded = CloudProtocol.urlEncode(relativePath)
         val req = requestBuilder("/api/download?path=$encoded").get().build()
         okHttp.newCall(req).execute().use { resp ->

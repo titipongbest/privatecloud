@@ -12,11 +12,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -177,89 +180,105 @@ class MainActivity : ComponentActivity() {
                     }
                 } else {
                     val activeInfo = state.serverInfo!!
-                    BackHandler(enabled = state.currentPath.isNotBlank()) {
+                    BackHandler(
+                        enabled = state.currentPath.isNotBlank() &&
+                            state.previewItem == null &&
+                            state.streamingItem == null
+                    ) {
                         viewModel.navigateUp()
                     }
 
-                    FileBrowserScreen(
-                        serverInfo = activeInfo,
-                        connectionMode = state.connectionMode,
-                        currentPath = state.currentPath,
-                        items = state.items,
-                        isLoading = state.isLoadingFiles,
-                        errorMessage = state.browserError,
-                        transferProgress = state.transferProgress,
-                        onLoadThumbnail = { path -> viewModel.fetchThumbnail(path) },
-                        onNavigateToPath = { path -> viewModel.loadDirectory(path) },
-                        onNavigateUp = { viewModel.navigateUp() },
-                        onRefresh = { viewModel.loadDirectory(state.currentPath) },
-                        onItemClick = { item ->
-                            if (item.isDirectory) {
-                                viewModel.loadDirectory(item.path)
-                            } else if (CloudProtocol.isMediaStreamable(item.mimeType, item.name)) {
-                                viewModel.openMediaStream(item)
-                            } else if (CloudProtocol.isImageMime(item.mimeType, item.name) ||
-                                CloudProtocol.isTextPreviewable(item.mimeType, item.name)
-                            ) {
-                                viewModel.openPreview(item)
-                            } else {
-                                openItemWithExternalApp(item)
-                            }
-                        },
-                        onDownloadItem = { item -> startDownloadWithPermissionCheck(item) },
-                        onOpenWithItem = { item -> openItemWithExternalApp(item) },
-                        onDeleteItem = { item ->
-                            viewModel.deleteItem(item) { msg ->
-                                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onUploadClick = { uploadPickerLauncher.launch(arrayOf("*/*")) },
-                        onCreateFolder = { folderName ->
-                            viewModel.createFolder(folderName) { msg ->
-                                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onDisconnect = { viewModel.disconnect() }
-                    )
-
-                    state.previewItem?.let { currentPreview ->
-                        FilePreviewDialog(
-                            item = currentPreview,
-                            content = state.previewContent,
-                            imageIndex = state.previewImageIndex,
-                            imageTotal = state.previewImageTotal,
-                            onPreviousImage = { viewModel.openAdjacentImage(-1) },
-                            onNextImage = { viewModel.openAdjacentImage(1) },
-                            onDismiss = { viewModel.closePreview() },
-                            onDownload = {
-                                viewModel.closePreview()
-                                startDownloadWithPermissionCheck(currentPreview)
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        FileBrowserScreen(
+                            serverInfo = activeInfo,
+                            connectionMode = state.connectionMode,
+                            currentPath = state.currentPath,
+                            items = state.items,
+                            isLoading = state.isLoadingFiles,
+                            isReconnecting = state.isReconnecting,
+                            connectionLostMessage = state.connectionLostMessage,
+                            thumbnailEpoch = state.thumbnailEpoch,
+                            errorMessage = state.browserError,
+                            transferProgress = state.transferProgress,
+                            onLoadThumbnail = { path -> viewModel.fetchThumbnail(path) },
+                            onNavigateToPath = { path -> viewModel.loadDirectory(path) },
+                            onNavigateUp = { viewModel.navigateUp() },
+                            onRefresh = { viewModel.refreshCurrentDirectory() },
+                            onReconnectNow = { viewModel.manualReconnect() },
+                            onRetryLoadDirectory = { viewModel.refreshCurrentDirectory() },
+                            onItemClick = { item ->
+                                if (item.isDirectory) {
+                                    viewModel.loadDirectory(item.path)
+                                } else if (CloudProtocol.isMediaStreamable(item.mimeType, item.name)) {
+                                    viewModel.openMediaStream(item)
+                                } else if (CloudProtocol.isImageMime(item.mimeType, item.name) ||
+                                    CloudProtocol.isTextPreviewable(item.mimeType, item.name)
+                                ) {
+                                    viewModel.openPreview(item)
+                                } else {
+                                    openItemWithExternalApp(item)
+                                }
                             },
-                            onOpenWith = {
-                                viewModel.closePreview()
-                                openItemWithExternalApp(currentPreview)
-                            }
-                        )
-                    }
-
-                    val activeStreamItem = state.streamingItem
-                    val streamHttpClient = viewModel.getStreamHttpClient()
-                    if (activeStreamItem != null && state.streamingUrl.isNotBlank() && streamHttpClient != null) {
-                        MediaPlayerDialog(
-                            item = activeStreamItem,
-                            streamUrl = state.streamingUrl,
-                            okHttpClient = streamHttpClient,
-                            authHeaders = viewModel.getStreamAuthHeaders(),
-                            onDismiss = { viewModel.closeMediaStream() },
-                            onDownload = {
-                                viewModel.closeMediaStream()
-                                startDownloadWithPermissionCheck(activeStreamItem)
+                            onDownloadItem = { item -> startDownloadWithPermissionCheck(item) },
+                            onOpenWithItem = { item -> openItemWithExternalApp(item) },
+                            onDeleteItem = { item ->
+                                viewModel.deleteItem(item) { msg ->
+                                    Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                                }
                             },
-                            onOpenWith = {
-                                viewModel.closeMediaStream()
-                                openItemWithExternalApp(activeStreamItem)
-                            }
+                            onUploadClick = { uploadPickerLauncher.launch(arrayOf("*/*")) },
+                            onCreateFolder = { folderName ->
+                                viewModel.createFolder(folderName) { msg ->
+                                    Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onDisconnect = { viewModel.disconnect() }
                         )
+
+                        state.previewItem?.let { currentPreview ->
+                            FilePreviewDialog(
+                                item = currentPreview,
+                                content = state.previewContent,
+                                isReconnecting = state.isReconnecting,
+                                imageIndex = state.previewImageIndex,
+                                imageTotal = state.previewImageTotal,
+                                onPreviousImage = { viewModel.openAdjacentImage(-1) },
+                                onNextImage = { viewModel.openAdjacentImage(1) },
+                                onRetry = { viewModel.retryPreview() },
+                                onDismiss = { viewModel.closePreview() },
+                                onDownload = {
+                                    viewModel.closePreview()
+                                    startDownloadWithPermissionCheck(currentPreview)
+                                },
+                                onOpenWith = {
+                                    viewModel.closePreview()
+                                    openItemWithExternalApp(currentPreview)
+                                }
+                            )
+                        }
+
+                        val activeStreamItem = state.streamingItem
+                        val streamHttpClient = viewModel.getStreamHttpClient()
+                        if (activeStreamItem != null && streamHttpClient != null) {
+                            MediaPlayerDialog(
+                                item = activeStreamItem,
+                                streamUrl = state.streamingUrl,
+                                okHttpClient = streamHttpClient,
+                                authHeaders = viewModel.getStreamAuthHeaders(),
+                                retryNonce = state.streamRetryNonce,
+                                isReconnecting = state.isReconnecting,
+                                onRetry = { viewModel.retryMediaStream() },
+                                onDismiss = { viewModel.closeMediaStream() },
+                                onDownload = {
+                                    viewModel.closeMediaStream()
+                                    startDownloadWithPermissionCheck(activeStreamItem)
+                                },
+                                onOpenWith = {
+                                    viewModel.closeMediaStream()
+                                    openItemWithExternalApp(activeStreamItem)
+                                }
+                            )
+                        }
                     }
                 }
             }

@@ -114,6 +114,8 @@ class MqttWsClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
     private val mqttConnected = AtomicBoolean(false)
+    private val reconnectLoopActive = AtomicBoolean(false)
+    private val keepAliveStarted = AtomicBoolean(false)
     private val packetIdGen = AtomicInteger(1)
     private val rxBuffer = ByteArrayOutputStream()
     private val rxLock = Any()
@@ -122,6 +124,8 @@ class MqttWsClient(
     private var webSocket: WebSocket? = null
     @Volatile
     private var connAckDeferred: CompletableDeferred<Boolean>? = null
+    @Volatile
+    private var reconnectAttempt: Int = 0
 
     private val subscriptions = ConcurrentHashMap<String, (String, ByteArray) -> Unit>()
 
@@ -141,6 +145,9 @@ class MqttWsClient(
         val ok = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
         if (ok) {
             startKeepAliveLoop()
+        } else if (autoReconnect && !closed.get()) {
+            startKeepAliveLoop()
+            scheduleReconnectLoop()
         }
         return ok
     }
@@ -153,29 +160,37 @@ class MqttWsClient(
             .header("Sec-WebSocket-Protocol", "mqtt")
             .build()
 
-        webSocket = okHttp.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+        val createdSocket = okHttp.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                if (ws !== webSocket || closed.get()) {
+                    runCatching { ws.cancel() }
+                    return
+                }
                 val clientId = "pc-" + UUID.randomUUID().toString().replace("-", "").take(16)
-                webSocket.send(encodeConnectPacket(clientId, keepAliveSec = 30).toByteString())
+                ws.send(encodeConnectPacket(clientId, keepAliveSec = 30).toByteString())
             }
 
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                if (ws !== webSocket || closed.get()) return
                 onRawBytes(bytes.toByteArray())
             }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
+            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                ws.close(1000, null)
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (ws !== webSocket) return
                 handleDisconnect()
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (ws !== webSocket) return
                 connAckDeferred?.complete(false)
                 handleDisconnect()
             }
         })
+        webSocket = createdSocket
     }
 
     private fun handleDisconnect() {
@@ -184,19 +199,44 @@ class MqttWsClient(
             onConnectionStateChanged(false)
         }
         if (autoReconnect && !closed.get()) {
-            scope.launch {
-                delay(3500)
-                if (isActive && !closed.get() && !mqttConnected.get()) {
+            scheduleReconnectLoop()
+        }
+    }
+
+    private fun scheduleReconnectLoop() {
+        if (!autoReconnect || closed.get()) return
+        if (!reconnectLoopActive.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                while (isActive && !closed.get() && !mqttConnected.get()) {
+                    val shift = minOf(reconnectAttempt, 3)
+                    val backoffMs = minOf(1500L shl shift, 8000L)
+                    delay(backoffMs)
+                    if (!isActive || closed.get() || mqttConnected.get()) break
+                    reconnectAttempt++
+                    val prev = webSocket
+                    webSocket = null
+                    runCatching { prev?.cancel() }
                     val d = CompletableDeferred<Boolean>()
                     connAckDeferred = d
                     openSocket()
-                    withTimeoutOrNull(8000L) { d.await() }
+                    val ok = withTimeoutOrNull(8000L) { d.await() } ?: false
+                    if (ok) {
+                        reconnectAttempt = 0
+                        break
+                    }
+                }
+            } finally {
+                reconnectLoopActive.set(false)
+                if (autoReconnect && !closed.get() && !mqttConnected.get()) {
+                    scheduleReconnectLoop()
                 }
             }
         }
     }
 
     private fun startKeepAliveLoop() {
+        if (!keepAliveStarted.compareAndSet(false, true)) return
         scope.launch {
             while (isActive && !closed.get()) {
                 delay(20_000)
