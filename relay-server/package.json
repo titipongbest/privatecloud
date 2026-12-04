@@ -1,0 +1,12 @@
+{
+  "name": "pocketcloud-relay",
+  "version": "1.0.0",
+  "description": "Lightweight stateless WebSocket-to-HTTP relay for PocketCloud Server over 4G/5G CGNAT",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

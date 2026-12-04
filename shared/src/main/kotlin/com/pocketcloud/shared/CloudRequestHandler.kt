@@ -1,0 +1,441 @@
+package com.pocketcloud.shared
+
+import kotlinx.serialization.encodeToString
+import java.io.ByteArrayInputStream
+import java.io.EOFException
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.io.PushbackInputStream
+import java.nio.charset.StandardCharsets
+
+data class CloudHttpRequest(
+    val method: String,
+    val path: String,
+    val query: String,
+    val headers: Map<String, String>, // lower-cased keys
+    val contentLength: Long,
+    val body: InputStream,
+    val remoteAddress: String = ""
+) {
+    fun header(name: String): String? = headers[name.lowercase()]
+}
+
+class CloudHttpResponse(
+    val status: Int,
+    val statusText: String,
+    val headers: MutableMap<String, String> = linkedMapOf(),
+    val contentLength: Long = 0L,
+    val bodyStream: InputStream? = null,
+    val bytesToSend: Long = contentLength
+) : AutoCloseable {
+    override fun close() {
+        runCatching { bodyStream?.close() }
+    }
+}
+
+data class CloudServerConfig(
+    val deviceName: String,
+    val accessPin: String,
+    val allowWrite: Boolean,
+    val startedAt: Long = System.currentTimeMillis()
+)
+
+class CloudRequestHandler(
+    private val storageProvider: () -> CloudStorage?,
+    private val configProvider: () -> CloudServerConfig,
+    private val onLog: (String) -> Unit = {},
+    private val onBytesTransferred: (Long) -> Unit = {}
+) {
+    fun handle(request: CloudHttpRequest): CloudHttpResponse {
+        val rawMethod = request.method.uppercase()
+        val isHead = rawMethod == "HEAD"
+        val effectiveMethod = if (isHead) "GET" else rawMethod
+        val path = request.path
+        val config = configProvider()
+
+        if (rawMethod == "OPTIONS") {
+            return emptyResponse(204, "No Content")
+        }
+
+        return try {
+            val queryParams = CloudProtocol.parseQueryParams(request.query)
+
+            if (effectiveMethod == "GET" && path == "/api/ping") {
+                val payload = PingResponse(ok = true, deviceName = config.deviceName)
+                return jsonResponse(200, "OK", CloudProtocol.json.encodeToString(payload))
+            }
+
+            if (!isAuthorized(request, queryParams, config.accessPin)) {
+                onLog("ปฏิเสธการเชื่อมต่อ (PIN ไม่ถูกต้อง) จาก ${request.remoteAddress.ifBlank { "client" }}")
+                return jsonResponse(
+                    401,
+                    "Unauthorized",
+                    CloudProtocol.json.encodeToString(ApiMessage(false, "รหัส PIN ไม่ถูกต้อง"))
+                )
+            }
+
+            val storage = storageProvider()
+            if (storage == null) {
+                return jsonResponse(
+                    503,
+                    "Service Unavailable",
+                    CloudProtocol.json.encodeToString(ApiMessage(false, "ยังไม่ได้เลือกโฟลเดอร์ที่แชร์"))
+                )
+            }
+
+            when {
+                effectiveMethod == "GET" && path == "/api/info" -> {
+                    val info = ServerInfo(
+                        deviceName = config.deviceName,
+                        rootFolderName = storage.getRootName(),
+                        allowWrite = config.allowWrite,
+                        startedAt = config.startedAt
+                    )
+                    onLog("เชื่อมต่อสำเร็จ: ${request.remoteAddress.ifBlank { "client" }}")
+                    jsonResponse(200, "OK", CloudProtocol.json.encodeToString(info))
+                }
+
+                effectiveMethod == "GET" && path == "/api/files" -> {
+                    val safePath = CloudProtocol.normalizeSafePath(queryParams["path"])
+                        ?: return badRequest("เส้นทางไฟล์ไม่ถูกต้อง")
+                    val items = storage.listFiles(safePath)
+                        ?: return notFound("ไม่พบโฟลเดอร์: $safePath")
+                    val sorted = items.sortedWith(
+                        compareByDescending<CloudItem> { it.isDirectory }
+                            .thenBy { it.name.lowercase() }
+                    )
+                    val resp = FileListResponse(path = safePath, items = sorted)
+                    onLog("เปิดดูโฟลเดอร์ /${safePath} (${sorted.size} รายการ)")
+                    jsonResponse(200, "OK", CloudProtocol.json.encodeToString(resp))
+                }
+
+                effectiveMethod == "GET" && path == "/api/download" -> {
+                    handleDownload(storage, queryParams, request, isHead)
+                }
+
+                effectiveMethod == "GET" && path == "/api/thumbnail" -> {
+                    val safePath = CloudProtocol.normalizeSafePath(queryParams["path"])
+                        ?: return badRequest("เส้นทางไฟล์ไม่ถูกต้อง")
+                    val maxDim = queryParams["size"]?.toIntOrNull()?.coerceIn(128, 1920) ?: 320
+                    val jpeg = storage.createThumbnailJpeg(safePath, maxDim)
+                        ?: return notFound("ไม่สามารถสร้างรูปตัวอย่างได้")
+                    onBytesTransferred(jpeg.size.toLong())
+                    bytesResponse(200, "OK", "image/jpeg", jpeg, mapOf("Cache-Control" to "private, max-age=300"))
+                }
+
+                rawMethod == "POST" && path == "/api/mkdir" -> {
+                    if (!config.allowWrite) {
+                        return forbidden("เซิร์ฟเวอร์เปิดโหมดอ่านอย่างเดียว")
+                    }
+                    val parentPath = CloudProtocol.normalizeSafePath(queryParams["path"])
+                        ?: return badRequest("เส้นทางโฟลเดอร์ไม่ถูกต้อง")
+                    val folderName = queryParams["name"]?.trim()
+                    if (!CloudProtocol.isSafeSingleName(folderName)) {
+                        return badRequest("ชื่อโฟลเดอร์ไม่ถูกต้อง")
+                    }
+                    val created = storage.createDirectory(parentPath, folderName!!)
+                        ?: return jsonResponse(
+                            500,
+                            "Internal Server Error",
+                            CloudProtocol.json.encodeToString(ApiMessage(false, "สร้างโฟลเดอร์ไม่สำเร็จ"))
+                        )
+                    onLog("สร้างโฟลเดอร์: ${created.path}")
+                    jsonResponse(201, "Created", CloudProtocol.json.encodeToString(created))
+                }
+
+                (rawMethod == "POST" || rawMethod == "PUT") && path == "/api/upload" -> {
+                    if (!config.allowWrite) {
+                        return forbidden("เซิร์ฟเวอร์เปิดโหมดอ่านอย่างเดียว")
+                    }
+                    val parentPath = CloudProtocol.normalizeSafePath(queryParams["path"])
+                        ?: return badRequest("เส้นทางโฟลเดอร์ไม่ถูกต้อง")
+                    val fileName = queryParams["name"]?.trim()
+                    if (!CloudProtocol.isSafeSingleName(fileName)) {
+                        return badRequest("ชื่อไฟล์ไม่ถูกต้อง")
+                    }
+                    val mime = request.header("content-type")
+                        ?.substringBefore(';')
+                        ?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                        ?: CloudProtocol.guessMimeType(fileName!!)
+
+                    var totalWritten = 0L
+                    val saved = storage.saveFile(parentPath, fileName!!, mime) { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var remaining = if (request.contentLength >= 0) request.contentLength else Long.MAX_VALUE
+                        while (remaining > 0) {
+                            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                            val read = request.body.read(buffer, 0, toRead)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            totalWritten += read
+                            onBytesTransferred(read.toLong())
+                            if (remaining != Long.MAX_VALUE) {
+                                remaining -= read
+                            }
+                        }
+                        if (request.contentLength >= 0 && totalWritten != request.contentLength) {
+                            throw EOFException("อัปโหลดไฟล์ไม่ครบ ($totalWritten / ${request.contentLength} bytes)")
+                        }
+                        output.flush()
+                        totalWritten
+                    } ?: return jsonResponse(
+                        500,
+                        "Internal Server Error",
+                        CloudProtocol.json.encodeToString(ApiMessage(false, "บันทึกไฟล์ไม่สำเร็จ"))
+                    )
+
+                    onLog("รับไฟล์อัปโหลด: ${saved.path} (${CloudProtocol.formatFileSize(totalWritten)})")
+                    jsonResponse(201, "Created", CloudProtocol.json.encodeToString(saved))
+                }
+
+                rawMethod == "DELETE" && path == "/api/file" -> {
+                    if (!config.allowWrite) {
+                        return forbidden("เซิร์ฟเวอร์เปิดโหมดอ่านอย่างเดียว")
+                    }
+                    val safePath = CloudProtocol.normalizeSafePath(queryParams["path"])
+                        ?: return badRequest("เส้นทางไฟล์ไม่ถูกต้อง")
+                    if (safePath.isEmpty()) {
+                        return badRequest("ไม่สามารถลบโฟลเดอร์หลักได้")
+                    }
+                    val deleted = storage.delete(safePath)
+                    if (!deleted) {
+                        return notFound("ไม่พบไฟล์หรือลบไม่สำเร็จ: $safePath")
+                    }
+                    onLog("ลบรายการ: $safePath")
+                    jsonResponse(200, "OK", CloudProtocol.json.encodeToString(ApiMessage(true, "ลบสำเร็จ")))
+                }
+
+                else -> notFound("ไม่พบเส้นทาง API: $path")
+            }
+        } catch (e: IllegalArgumentException) {
+            badRequest("พารามิเตอร์ไม่ถูกต้อง: ${e.message}")
+        } catch (e: Exception) {
+            onLog("เกิดข้อผิดพลาดที่ $path: ${e.message}")
+            jsonResponse(
+                500,
+                "Internal Server Error",
+                CloudProtocol.json.encodeToString(ApiMessage(false, e.message ?: "Internal server error"))
+            )
+        }
+    }
+
+    private fun handleDownload(
+        storage: CloudStorage,
+        queryParams: Map<String, String>,
+        request: CloudHttpRequest,
+        isHead: Boolean
+    ): CloudHttpResponse {
+        val safePath = CloudProtocol.normalizeSafePath(queryParams["path"])
+            ?: return badRequest("เส้นทางไฟล์ไม่ถูกต้อง")
+        if (safePath.isEmpty()) return badRequest("กรุณาระบุชื่อไฟล์")
+
+        val opened = storage.openInputStream(safePath)
+            ?: return notFound("ไม่พบไฟล์: $safePath")
+
+        val item = opened.item
+        val totalSize = item.size
+        val mime = item.mimeType.ifBlank { CloudProtocol.guessMimeType(item.name) }
+        val encodedName = CloudProtocol.urlEncode(item.name)
+
+        if (isHead) {
+            runCatching { opened.inputStream.close() }
+            val headers = baseHeaders().apply {
+                put("Content-Type", mime)
+                put("Accept-Ranges", "bytes")
+                put("Content-Disposition", "inline; filename*=UTF-8''$encodedName")
+            }
+            return CloudHttpResponse(200, "OK", headers, totalSize.coerceAtLeast(0L), null, 0L)
+        }
+
+        val rangeHeader = request.header("range")
+        if (!rangeHeader.isNullOrBlank() && totalSize > 0 && rangeHeader.startsWith("bytes=")) {
+            val rangeSpec = rangeHeader.removePrefix("bytes=").substringBefore(',').trim()
+            val dashIdx = rangeSpec.indexOf('-')
+            if (dashIdx < 0) {
+                opened.inputStream.close()
+                return rangeNotSatisfiable(totalSize)
+            }
+            val startStr = rangeSpec.substring(0, dashIdx).trim()
+            val endStr = rangeSpec.substring(dashIdx + 1).trim()
+
+            val start: Long
+            val end: Long
+            if (startStr.isEmpty()) {
+                // Suffix range: bytes=-500
+                val suffixLen = endStr.toLongOrNull()
+                if (suffixLen == null || suffixLen <= 0) {
+                    opened.inputStream.close()
+                    return rangeNotSatisfiable(totalSize)
+                }
+                start = (totalSize - suffixLen).coerceAtLeast(0L)
+                end = totalSize - 1
+            } else {
+                val parsedStart = startStr.toLongOrNull()
+                val parsedEnd = if (endStr.isEmpty()) totalSize - 1 else endStr.toLongOrNull()
+                if (parsedStart == null || parsedEnd == null) {
+                    opened.inputStream.close()
+                    return rangeNotSatisfiable(totalSize)
+                }
+                start = parsedStart
+                end = parsedEnd.coerceAtMost(totalSize - 1)
+            }
+
+            if (start < 0 || start >= totalSize || end < start) {
+                opened.inputStream.close()
+                return rangeNotSatisfiable(totalSize)
+            }
+
+            val skipped = skipFully(opened.inputStream, start)
+            if (skipped < start) {
+                opened.inputStream.close()
+                return rangeNotSatisfiable(totalSize)
+            }
+            val length = end - start + 1
+            onLog("สตรีมไฟล์ (Range): ${item.name} (${CloudProtocol.formatFileSize(length)})")
+            val headers = baseHeaders().apply {
+                put("Content-Type", mime)
+                put("Accept-Ranges", "bytes")
+                put("Content-Range", "bytes $start-$end/$totalSize")
+                put("Content-Disposition", "inline; filename*=UTF-8''$encodedName")
+            }
+            return CloudHttpResponse(
+                status = 206,
+                statusText = "Partial Content",
+                headers = headers,
+                contentLength = length,
+                bodyStream = CountingInputStream(opened.inputStream, onBytesTransferred),
+                bytesToSend = length
+            )
+        }
+
+        // Handle SAF virtual files where reported size is 0 but stream actually has data
+        var effectiveContentLength = totalSize
+        var effectiveBytesToSend = totalSize
+        var streamToUse: InputStream = opened.inputStream
+        if (totalSize <= 0L) {
+            val pb = PushbackInputStream(opened.inputStream, 1)
+            val firstByte = pb.read()
+            if (firstByte == -1) {
+                effectiveContentLength = 0L
+                effectiveBytesToSend = 0L
+                streamToUse = pb
+            } else {
+                pb.unread(firstByte)
+                effectiveContentLength = -1L
+                effectiveBytesToSend = -1L
+                streamToUse = pb
+            }
+        }
+
+        onLog("ดาวน์โหลดไฟล์: ${item.name} (${if (totalSize > 0) CloudProtocol.formatFileSize(totalSize) else "stream"})")
+        val headers = baseHeaders().apply {
+            put("Content-Type", mime)
+            put("Accept-Ranges", "bytes")
+            put("Content-Disposition", "attachment; filename*=UTF-8''$encodedName")
+        }
+        return CloudHttpResponse(
+            status = 200,
+            statusText = "OK",
+            headers = headers,
+            contentLength = effectiveContentLength,
+            bodyStream = CountingInputStream(streamToUse, onBytesTransferred),
+            bytesToSend = effectiveBytesToSend
+        )
+    }
+
+    private fun rangeNotSatisfiable(totalSize: Long): CloudHttpResponse {
+        val headers = baseHeaders().apply {
+            put("Content-Range", "bytes */$totalSize")
+        }
+        return CloudHttpResponse(416, "Range Not Satisfiable", headers, 0L, null, 0L)
+    }
+
+    private fun skipFully(input: InputStream, bytesToSkip: Long): Long {
+        var remaining = bytesToSkip
+        val skipBuf = ByteArray(8192)
+        while (remaining > 0) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0) {
+                remaining -= skipped
+            } else {
+                val read = input.read(skipBuf, 0, minOf(skipBuf.size.toLong(), remaining).toInt())
+                if (read <= 0) break
+                remaining -= read
+            }
+        }
+        return bytesToSkip - remaining
+    }
+
+    private class CountingInputStream(
+        delegate: InputStream,
+        private val onBytes: (Long) -> Unit
+    ) : FilterInputStream(delegate) {
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) onBytes(1L)
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) onBytes(n.toLong())
+            return n
+        }
+    }
+
+    private fun isAuthorized(
+        request: CloudHttpRequest,
+        queryParams: Map<String, String>,
+        expectedPin: String
+    ): Boolean {
+        if (expectedPin.isBlank()) return true
+        val rawHeader = request.header(CloudProtocol.HEADER_TOKEN)?.trim()
+        val decodedHeader = rawHeader?.let { CloudProtocol.urlDecode(it) }
+        val tokenQuery = queryParams["token"]?.trim()
+        return rawHeader == expectedPin || decodedHeader == expectedPin || tokenQuery == expectedPin
+    }
+
+    private fun baseHeaders(): MutableMap<String, String> = linkedMapOf(
+        "Access-Control-Allow-Origin" to "*",
+        "Access-Control-Allow-Headers" to "${CloudProtocol.HEADER_TOKEN}, Content-Type, Range",
+        "Access-Control-Allow-Methods" to "GET, HEAD, POST, PUT, DELETE, OPTIONS"
+    )
+
+    private fun jsonResponse(status: Int, statusText: String, jsonBody: String): CloudHttpResponse {
+        val bytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+        return bytesResponse(status, statusText, "application/json; charset=utf-8", bytes)
+    }
+
+    private fun bytesResponse(
+        status: Int,
+        statusText: String,
+        contentType: String,
+        bytes: ByteArray,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): CloudHttpResponse {
+        val headers = baseHeaders().apply {
+            put("Content-Type", contentType)
+            putAll(extraHeaders)
+        }
+        return CloudHttpResponse(
+            status = status,
+            statusText = statusText,
+            headers = headers,
+            contentLength = bytes.size.toLong(),
+            bodyStream = ByteArrayInputStream(bytes),
+            bytesToSend = bytes.size.toLong()
+        )
+    }
+
+    private fun emptyResponse(status: Int, statusText: String): CloudHttpResponse =
+        CloudHttpResponse(status, statusText, baseHeaders(), 0L, null, 0L)
+
+    private fun badRequest(msg: String) =
+        jsonResponse(400, "Bad Request", CloudProtocol.json.encodeToString(ApiMessage(false, msg)))
+
+    private fun forbidden(msg: String) =
+        jsonResponse(403, "Forbidden", CloudProtocol.json.encodeToString(ApiMessage(false, msg)))
+
+    private fun notFound(msg: String) =
+        jsonResponse(404, "Not Found", CloudProtocol.json.encodeToString(ApiMessage(false, msg)))
+}

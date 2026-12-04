@@ -1,0 +1,429 @@
+package com.pocketcloud.client
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import com.pocketcloud.shared.ApiMessage
+import com.pocketcloud.shared.CloudItem
+import com.pocketcloud.shared.CloudProtocol
+import com.pocketcloud.shared.FileListResponse
+import com.pocketcloud.shared.LanSubnetUtils
+import com.pocketcloud.shared.ServerInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class CloudApiException(message: String, val code: Int = 0) : IOException(message)
+
+class CloudApiClient(
+    baseUrl: String,
+    private val accessPin: String,
+    context: Context? = null,
+    connectTimeoutSec: Long = 10L
+) {
+    val normalizedBaseUrl: String = normalizeBaseUrl(baseUrl)
+
+    private val okHttp: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .proxySelector(LanNetworkRouter.directLanProxySelector)
+        .apply {
+            if (context != null) {
+                socketFactory(LanNetworkRouter.createSocketFactory(context))
+                dns(LanNetworkRouter.createWifiAwareDns(context))
+            }
+        }
+        .build()
+
+    companion object {
+        fun normalizeBaseUrl(raw: String): String {
+            var trimmed = raw.trim().trimEnd('/')
+            if (!trimmed.startsWith("http://", ignoreCase = true) &&
+                !trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                trimmed = "http://$trimmed"
+            }
+            // If user typed a bare IPv4 like "192.168.1.42" or "http://192.168.1.42" without :port or /path,
+            // append default PocketCloud port 8080 so it doesn't hit port 80 Connection Refused!
+            if (trimmed.startsWith("http://", ignoreCase = true)) {
+                val hostPart = trimmed.substring(7)
+                if (!hostPart.contains('/') && !hostPart.contains(':') && LanSubnetUtils.parseIpv4ToInt(hostPart) != null) {
+                    return "http://$hostPart:${CloudProtocol.DEFAULT_PORT}"
+                }
+            }
+            return trimmed
+        }
+    }
+
+    private fun requestBuilder(endpoint: String): Request.Builder {
+        val builder = Request.Builder().url("$normalizedBaseUrl$endpoint")
+        if (accessPin.isNotBlank()) {
+            builder.addHeader(CloudProtocol.HEADER_TOKEN, CloudProtocol.urlEncode(accessPin))
+        }
+        return builder
+    }
+
+    private fun parseError(code: Int, body: String?): CloudApiException {
+        val msg = body?.let {
+            runCatching { CloudProtocol.json.decodeFromString<ApiMessage>(it).message }.getOrNull()
+        } ?: when (code) {
+            401 -> "รหัส PIN ไม่ถูกต้อง"
+            403 -> "เซิร์ฟเวอร์ไม่อนุญาตให้แก้ไขไฟล์ (โหมดอ่านอย่างเดียว)"
+            404 -> "ไม่พบไฟล์หรือโฟลเดอร์"
+            502, 503, 504 -> "เซิร์ฟเวอร์ปลายทางออฟไลน์หรือไม่ตอบสนอง"
+            else -> "เกิดข้อผิดพลาดจากเซิร์ฟเวอร์ (HTTP $code)"
+        }
+        return CloudApiException(msg, code)
+    }
+
+    suspend fun getServerInfo(): ServerInfo = withContext(Dispatchers.IO) {
+        val req = requestBuilder("/api/info").get().build()
+        okHttp.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string()
+            if (!resp.isSuccessful || bodyStr == null) {
+                throw parseError(resp.code, bodyStr)
+            }
+            CloudProtocol.json.decodeFromString(bodyStr)
+        }
+    }
+
+    suspend fun listFiles(relativePath: String): FileListResponse = withContext(Dispatchers.IO) {
+        val encoded = CloudProtocol.urlEncode(relativePath)
+        val req = requestBuilder("/api/files?path=$encoded").get().build()
+        okHttp.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string()
+            if (!resp.isSuccessful || bodyStr == null) {
+                throw parseError(resp.code, bodyStr)
+            }
+            CloudProtocol.json.decodeFromString(bodyStr)
+        }
+    }
+
+    suspend fun fetchThumbnail(relativePath: String, maxDim: Int = 320): Bitmap? = withContext(Dispatchers.IO) {
+        val encoded = CloudProtocol.urlEncode(relativePath)
+        val req = requestBuilder("/api/thumbnail?path=$encoded&size=$maxDim").get().build()
+        runCatching {
+            okHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val bytes = resp.body?.bytes() ?: return@use null
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }
+        }.getOrNull()
+    }
+
+    suspend fun fetchTextPreview(relativePath: String, maxBytes: Int = 256 * 1024): String =
+        withContext(Dispatchers.IO) {
+            val encoded = CloudProtocol.urlEncode(relativePath)
+            val req = requestBuilder("/api/download?path=$encoded")
+                .addHeader("Range", "bytes=0-${maxBytes - 1}")
+                .get()
+                .build()
+            okHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 206) {
+                    throw parseError(resp.code, resp.body?.string())
+                }
+                val stream = resp.body?.byteStream() ?: return@use ""
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var remaining = maxBytes
+                while (remaining > 0) {
+                    val read = stream.read(buf, 0, minOf(buf.size, remaining))
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    remaining -= read
+                }
+                out.toByteArray().toString(Charsets.UTF_8)
+            }
+        }
+
+    suspend fun fetchImagePreview(relativePath: String): Bitmap? = withContext(Dispatchers.IO) {
+        // Request server-downsampled 1440px JPEG preview first (prevents 200MB Bitmap OOM & fast over Cloud Tunnel!)
+        val fastPreview = fetchThumbnail(relativePath, maxDim = 1440)
+        if (fastPreview != null) return@withContext fastPreview
+
+        // Fallback: stream to temp file and decode with safe inSampleSize <= 1920px
+        val encoded = CloudProtocol.urlEncode(relativePath)
+        val req = requestBuilder("/api/download?path=$encoded").get().build()
+        okHttp.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw parseError(resp.code, resp.body?.string())
+            }
+            val bytes = resp.body?.bytes() ?: return@use null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@use null
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > 1920 || bounds.outHeight / sampleSize > 1920) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }
+    }
+
+    suspend fun downloadToCache(
+        context: Context,
+        item: CloudItem,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): File = withContext(Dispatchers.IO) {
+        val encoded = CloudProtocol.urlEncode(item.path)
+        val req = requestBuilder("/api/download?path=$encoded").get().build()
+        val cacheDir = File(context.cacheDir, "cloud_downloads").apply { mkdirs() }
+        val safeName = CloudProtocol.sanitizeFileName(item.name)
+        val destFile = File(cacheDir, safeName)
+
+        try {
+            okHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw parseError(resp.code, resp.body?.string())
+                }
+                val body = resp.body ?: throw CloudApiException("ไม่พบข้อมูลไฟล์")
+                val total = body.contentLength().takeIf { it > 0 } ?: item.size
+                body.byteStream().use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        var downloaded = 0L
+                        var lastReport = 0L
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReport >= 100L) {
+                                lastReport = now
+                                onProgress(downloaded, total)
+                            }
+                        }
+                        output.flush()
+                        onProgress(downloaded, total)
+                    }
+                }
+            }
+            destFile
+        } catch (t: Throwable) {
+            runCatching { destFile.delete() }
+            throw t
+        }
+    }
+
+    suspend fun downloadToPublicDownloads(
+        context: Context,
+        item: CloudItem,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): String = withContext(Dispatchers.IO) {
+        val encoded = CloudProtocol.urlEncode(item.path)
+        val req = requestBuilder("/api/download?path=$encoded").get().build()
+        val safeDisplayName = CloudProtocol.sanitizeFileName(item.name)
+
+        okHttp.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw parseError(resp.code, resp.body?.string())
+            }
+            val body = resp.body ?: throw CloudApiException("ไม่พบข้อมูลไฟล์")
+            val total = body.contentLength().takeIf { it > 0 } ?: item.size
+            val mime = item.mimeType.ifBlank { CloudProtocol.guessMimeType(item.name) }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeDisplayName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PocketCloud")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw CloudApiException("ไม่สามารถสร้างไฟล์ในโฟลเดอร์ Downloads ได้")
+                try {
+                    resolver.openOutputStream(uri)?.use { output ->
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            var downloaded = 0L
+                            var lastReport = 0L
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastReport >= 100L) {
+                                    lastReport = now
+                                    onProgress(downloaded, total)
+                                }
+                            }
+                            output.flush()
+                            onProgress(downloaded, total)
+                        }
+                    } ?: throw CloudApiException("ไม่สามารถเขียนไฟล์ได้")
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (e: Exception) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+                "Downloads/PocketCloud/$safeDisplayName"
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "PocketCloud"
+                ).apply { mkdirs() }
+                val outFile = File(dir, safeDisplayName)
+                try {
+                    FileOutputStream(outFile).use { output ->
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            var downloaded = 0L
+                            var lastReport = 0L
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastReport >= 100L) {
+                                    lastReport = now
+                                    onProgress(downloaded, total)
+                                }
+                            }
+                            output.flush()
+                            onProgress(downloaded, total)
+                        }
+                    }
+                    MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf(mime), null)
+                } catch (e: Exception) {
+                    runCatching { outFile.delete() }
+                    throw e
+                }
+                outFile.absolutePath
+            }
+        }
+    }
+
+    suspend fun createFolder(parentPath: String, name: String): CloudItem =
+        withContext(Dispatchers.IO) {
+            val encodedPath = CloudProtocol.urlEncode(parentPath)
+            val encodedName = CloudProtocol.urlEncode(name)
+            val req = requestBuilder("/api/mkdir?path=$encodedPath&name=$encodedName")
+                .post(ByteArray(0).toRequestBody(null))
+                .build()
+            okHttp.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string()
+                if (!resp.isSuccessful || bodyStr == null) {
+                    throw parseError(resp.code, bodyStr)
+                }
+                CloudProtocol.json.decodeFromString(bodyStr)
+            }
+        }
+
+    suspend fun uploadUri(
+        context: Context,
+        parentPath: String,
+        sourceUri: Uri,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): CloudItem = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        var fileName = "upload_${System.currentTimeMillis()}"
+        var fileSize = -1L
+
+        runCatching {
+            resolver.query(sourceUri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                            cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { fileName = it }
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            fileSize = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+        }
+
+        if (fileSize < 0L) {
+            runCatching {
+                resolver.openAssetFileDescriptor(sourceUri, "r")?.use { afd ->
+                    if (afd.length >= 0L) fileSize = afd.length
+                }
+            }
+        }
+
+        val safeName = CloudProtocol.sanitizeFileName(fileName)
+        val mime = resolver.getType(sourceUri) ?: CloudProtocol.guessMimeType(safeName)
+        val encodedPath = CloudProtocol.urlEncode(parentPath)
+        val encodedName = CloudProtocol.urlEncode(safeName)
+
+        val streamingBody = object : RequestBody() {
+            override fun contentType(): MediaType? = mime.toMediaTypeOrNull()
+            override fun contentLength(): Long = fileSize
+            override fun writeTo(sink: BufferedSink) {
+                val input = resolver.openInputStream(sourceUri)
+                    ?: throw IOException("ไม่สามารถเปิดไฟล์ที่เลือกได้")
+                input.use { stream ->
+                    val buf = ByteArray(64 * 1024)
+                    var uploaded = 0L
+                    var lastReport = 0L
+                    while (true) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        sink.write(buf, 0, read)
+                        uploaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 100L) {
+                            lastReport = now
+                            onProgress(uploaded, fileSize)
+                        }
+                    }
+                    sink.flush()
+                    onProgress(uploaded, fileSize)
+                }
+            }
+        }
+
+        val req = requestBuilder("/api/upload?path=$encodedPath&name=$encodedName")
+            .post(streamingBody)
+            .build()
+
+        okHttp.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string()
+            if (!resp.isSuccessful || bodyStr == null) {
+                throw parseError(resp.code, bodyStr)
+            }
+            CloudProtocol.json.decodeFromString(bodyStr)
+        }
+    }
+
+    suspend fun deleteItem(relativePath: String): ApiMessage = withContext(Dispatchers.IO) {
+        val encodedPath = CloudProtocol.urlEncode(relativePath)
+        val req = requestBuilder("/api/file?path=$encodedPath").delete().build()
+        okHttp.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string()
+            if (!resp.isSuccessful || bodyStr == null) {
+                throw parseError(resp.code, bodyStr)
+            }
+            CloudProtocol.json.decodeFromString(bodyStr)
+        }
+    }
+}
