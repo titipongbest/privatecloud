@@ -87,9 +87,4 @@ jobs:
             sleep 3
             adb shell am start -W -n com.pocketcloud.client/.MainActivity
             sleep 3
-            if adb logcat -d | grep -q "FATAL EXCEPTION"; then
-              echo "FATAL CRASH DETECTED IN LOGCAT:"
-              adb logcat -d | grep -A 30 "FATAL EXCEPTION"
-              exit 1
-            fi
-            echo "Both PocketCloud Server & Client launched cleanly on Android 14 Emulator with zero crashes!"
+            if adb logcat -d | grep -q "FATAL EXCEPTION"; then adb logcat -d | grep -A 30 "FATAL EXCEPTION"; exit 1; else echo "Both PocketCloud Server & Client launched cleanly on Android 14 Emulator with zero crashes!"; fi
