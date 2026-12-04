@@ -1,0 +1,4 @@
+requests>=2.31.0
+cryptography>=42.0.0
+websocket-client>=1.8.0
+Pillow>=10.3.0

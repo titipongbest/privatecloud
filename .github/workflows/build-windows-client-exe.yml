@@ -1,0 +1,53 @@
+name: Build Windows Client (.exe)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "python-client/**"
+      - ".github/workflows/build-windows-client-exe.yml"
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "python-client/**"
+  workflow_dispatch:
+
+jobs:
+  build-windows-exe:
+    name: Build & Verify PocketCloudClient.exe (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies & PyInstaller
+        working-directory: python-client
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run Python Client unit & protocol tests
+        working-directory: python-client
+        run: python -m unittest discover -s tests -v
+
+      - name: Build standalone PocketCloudClient.exe
+        working-directory: python-client
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name PocketCloudClient main.py
+
+      - name: Smoke-test compiled PocketCloudClient.exe on Windows
+        working-directory: python-client
+        run: |
+          .\dist\PocketCloudClient.exe --self-test
+          dir dist\PocketCloudClient.exe
+
+      - name: Upload PocketCloudClient.exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocketcloud-windows-exe
+          path: python-client/dist/PocketCloudClient.exe

@@ -8,3 +8,9 @@
 .externalNativeBuild/
 .cxx/
 relay-server/node_modules/
+__pycache__/
+*.pyc
+python-client/.venv/
+python-client/dist/
+python-client/build/
+python-client/*.spec

@@ -4,10 +4,11 @@
 
 ---
 
-## ไฟล์ APK พร้อมติดตั้ง
+## ไฟล์พร้อมติดตั้ง
 
-- **เครื่องต้นทางเก็บไฟล์ (`PocketCloud Server`):** `server-app/build/outputs/apk/debug/server-app-debug.apk`
-- **เครื่องเข้าถึงไฟล์ (`PocketCloud Client`):** `client-app/build/outputs/apk/debug/client-app-debug.apk`
+- **เครื่องต้นทางเก็บไฟล์ (`PocketCloud Server` Android):** `server-app/build/outputs/apk/debug/server-app-debug.apk`
+- **เครื่องเข้าถึงไฟล์ (`PocketCloud Client` Android):** `client-app/build/outputs/apk/debug/client-app-debug.apk`
+- **เครื่องเข้าถึงไฟล์บนคอมพิวเตอร์ Windows (`PocketCloudClient.exe`):** `python-client/` (ดาวน์โหลดไฟล์ `.exe` สำเร็จรูปได้จาก GitHub Actions Artifact `pocketcloud-windows-exe` หรือรัน `python-client/build_exe.bat`)
 
 ---
 
