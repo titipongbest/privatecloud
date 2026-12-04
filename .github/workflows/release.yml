@@ -1,0 +1,166 @@
+name: Build & Publish GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.2.0). Leave blank to auto-detect from client-app/build.gradle.kts"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-release:
+    name: Build Signed Android Release APKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run shared unit tests
+        run: ./gradlew :shared:test --console=plain
+
+      - name: Assemble Signed Server & Client Release APKs
+        run: ./gradlew :server-app:assembleRelease :client-app:assembleRelease --console=plain
+
+      - name: Verify APK signatures
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --print-certs server-app/build/outputs/apk/release/server-app-release.apk
+          "$APKSIGNER" verify --print-certs client-app/build/outputs/apk/release/client-app-release.apk
+
+      - name: Upload Android Release APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-apks
+          path: |
+            server-app/build/outputs/apk/release/server-app-release.apk
+            client-app/build/outputs/apk/release/client-app-release.apk
+
+  build-windows-release:
+    name: Build Windows Client (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies & PyInstaller
+        working-directory: python-client
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run Python Client unit tests
+        working-directory: python-client
+        run: python -m unittest discover -s tests -v
+
+      - name: Build standalone PocketCloudClient.exe
+        working-directory: python-client
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PocketCloudClient main.py
+
+      - name: Smoke-test compiled PocketCloudClient.exe
+        working-directory: python-client
+        run: .\dist\PocketCloudClient.exe --self-test
+
+      - name: Upload Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-exe
+          path: python-client/dist/PocketCloudClient.exe
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android-release, build-windows-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Android Release APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: release-android-apks
+          path: dist-assets
+
+      - name: Download Windows EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-exe
+          path: dist-assets
+
+      - name: Prepare release files and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VER=$(grep -E 'versionName\s*=' client-app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+            TAG="v${VER}"
+          fi
+
+          mkdir -p release-out
+          SERVER_APK=$(find dist-assets -name "server-app-release.apk" | head -n1)
+          CLIENT_APK=$(find dist-assets -name "client-app-release.apk" | head -n1)
+          WIN_EXE=$(find dist-assets -name "PocketCloudClient.exe" | head -n1)
+
+          cp "$SERVER_APK" "release-out/PocketCloud-Server-${TAG}.apk"
+          cp "$CLIENT_APK" "release-out/PocketCloud-Client-${TAG}.apk"
+          cp "$WIN_EXE" "release-out/PocketCloud-Client-Windows.exe"
+          ls -lh release-out/
+
+          cat <<EOF > release_notes.md
+          ## PocketCloud ${TAG}
+
+          ### มีอะไรใหม่ในเวอร์ชัน Android ${TAG}
+          - **สตรีมวิดีโอและเสียงจากคลาวด์ทันที (AndroidX Media3 ExoPlayer)** — แตะไฟล์วิดีโอ/เสียง (mp4, mkv, webm, mov, mp3, m4a, wav, flac, ogg) เพื่อเล่นและกรอข้ามเวลา (HTTP 206 Partial Content) ได้ทันทีโดยไม่ต้องรอโหลดทั้งไฟล์ รองรับทั้ง **Direct Wi-Fi/LAN** และ **Cloud ID Tunnel (4G/5G)**
+          - **รูปปกวิดีโอ (Video Thumbnails)** — แอป Server ดึงภาพปกจากวิดีโอด้วย MediaMetadataRetriever และแอป Client แสดงปกพร้อมไอคอนปุ่ม Play
+          - **ตัวดูรูปภาพเต็มจอแบบแกลเลอรี** — รองรับถ่างนิ้วซูม (Pinch-to-Zoom สูงสุด 4.5x), ลากเลื่อน (Pan), แตะ 2 ครั้งเพื่อซูม/รีเซ็ต และปุ่มเลื่อนดูรูปก่อนหน้า/ถัดไปในโฟลเดอร์
+          - **Signed Release APKs** — บิลด์โหมด Release (ขนาดเล็กลงและทำงานลื่นขึ้น) พร้อมลงลายเซ็นติดตั้งลงมือถือ Android ได้ทันที
+
+          ### ไฟล์ดาวน์โหลด
+          - **PocketCloud-Server-${TAG}.apk** — ติดตั้งบนมือถือเครื่องที่ต้องการแชร์ไฟล์เป็นคลาวด์ (Android 8.0+)
+          - **PocketCloud-Client-${TAG}.apk** — ติดตั้งบนมือถืออีกเครื่องเพื่อเปิดดูไฟล์/รูป/สตรีมวิดีโอ (Android 8.0+)
+          - **PocketCloud-Client-Windows.exe** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว ไม่ต้องลง Python)
+
+          > หมายเหตุ: หากเคยติดตั้งเวอร์ชัน Debug ก่อนหน้าแล้วติดตั้งทับไม่ได้ ให้ถอนการติดตั้งเวอร์ชันเก่าก่อนแล้วค่อยติดตั้งไฟล์ Release ${TAG} (แนะนำให้อัปเดตทั้งแอป Server และ Client เป็นเวอร์ชันเดียวกัน)
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "PocketCloud ${TAG}" --notes-file release_notes.md
+            gh release upload "$TAG" \
+              "release-out/PocketCloud-Server-${TAG}.apk" \
+              "release-out/PocketCloud-Client-${TAG}.apk" \
+              "release-out/PocketCloud-Client-Windows.exe" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "release-out/PocketCloud-Server-${TAG}.apk" \
+              "release-out/PocketCloud-Client-${TAG}.apk" \
+              "release-out/PocketCloud-Client-Windows.exe" \
+              --title "PocketCloud ${TAG}" \
+              --notes-file release_notes.md \
+              --latest
+          fi
