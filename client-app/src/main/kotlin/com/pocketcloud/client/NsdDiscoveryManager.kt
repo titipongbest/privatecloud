@@ -41,7 +41,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
@@ -66,7 +66,8 @@ class NsdDiscoveryManager(context: Context) {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var scope: CoroutineScope? = null
     private var udpListenSocket: DatagramSocket? = null
-    private val callbackExecutor = Executors.newSingleThreadExecutor()
+    // Runs inline on NsdManager's own background HandlerThread: zero thread leaks and never throws RejectedExecutionException on stop!
+    private val callbackExecutor = Executor { runnable -> runCatching { runnable.run() } }
     private val activeInfoCallbacks = CopyOnWriteArrayList<Any>()
     private val resolveMutex = Mutex()
 
@@ -139,7 +140,6 @@ class NsdDiscoveryManager(context: Context) {
 
     fun release() {
         stopDiscovery()
-        runCatching { callbackExecutor.shutdownNow() }
     }
 
     private fun addDiscovered(server: DiscoveredServer) {
