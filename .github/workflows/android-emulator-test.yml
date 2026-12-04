@@ -79,12 +79,15 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
           script: |
-            ./gradlew :server-app:connectedDebugAndroidTest :client-app:connectedDebugAndroidTest --console=plain
+            ./gradlew :server-app:assembleDebug :client-app:assembleDebug --console=plain
+            adb shell mkdir -p /sdcard/Documents/PocketCloudE2E
+            adb shell "echo 'Hello from real Android 14 Server SAF!' > /sdcard/Documents/PocketCloudE2E/hello_e2e.txt"
             adb install -r server-app/build/outputs/apk/debug/server-app-debug.apk
             adb install -r client-app/build/outputs/apk/debug/client-app-debug.apk
+            ./gradlew :server-app:connectedDebugAndroidTest :client-app:connectedDebugAndroidTest --console=plain
             adb logcat -c
             adb shell am start -W -n com.pocketcloud.server/.MainActivity
             sleep 3
             adb shell am start -W -n com.pocketcloud.client/.MainActivity
             sleep 3
-            if adb logcat -d | grep -q "FATAL EXCEPTION"; then adb logcat -d | grep -A 30 "FATAL EXCEPTION"; exit 1; else echo "Both PocketCloud Server & Client launched cleanly on Android 14 Emulator with zero crashes!"; fi
+            if adb logcat -d | grep -q "FATAL EXCEPTION"; then adb logcat -d | grep -A 30 "FATAL EXCEPTION"; exit 1; else echo "Both PocketCloud Server & Client passed 2-App E2E & smoke launch with zero crashes!"; fi
