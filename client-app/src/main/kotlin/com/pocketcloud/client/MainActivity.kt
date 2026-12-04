@@ -221,6 +221,11 @@ class MainActivity : ComponentActivity() {
                             },
                             onDownloadItem = { item -> startDownloadWithPermissionCheck(item) },
                             onOpenWithItem = { item -> openItemWithExternalApp(item) },
+                            onRenameItem = { item, newName ->
+                                viewModel.renameItem(item, newName) { msg ->
+                                    Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
                             onDeleteItem = { item ->
                                 viewModel.deleteItem(item) { msg ->
                                     Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()

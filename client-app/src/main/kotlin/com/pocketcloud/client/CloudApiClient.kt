@@ -594,4 +594,19 @@ class CloudApiClient(
             CloudProtocol.json.decodeFromString(bodyStr)
         }
     }
+
+    suspend fun renameItem(relativePath: String, newName: String): CloudItem = withContext(Dispatchers.IO) {
+        val encodedPath = CloudProtocol.urlEncode(relativePath)
+        val encodedName = CloudProtocol.urlEncode(newName)
+        val req = requestBuilder("/api/rename?path=$encodedPath&name=$encodedName")
+            .post(ByteArray(0).toRequestBody(null))
+            .build()
+        okHttp.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string()
+            if (!resp.isSuccessful || bodyStr == null) {
+                throw parseError(resp.code, bodyStr)
+            }
+            CloudProtocol.json.decodeFromString(bodyStr)
+        }
+    }
 }

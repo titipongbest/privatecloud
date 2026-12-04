@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
@@ -116,6 +117,7 @@ fun FileBrowserScreen(
     onItemClick: (CloudItem) -> Unit,
     onDownloadItem: (CloudItem) -> Unit,
     onOpenWithItem: (CloudItem) -> Unit,
+    onRenameItem: (CloudItem, String) -> Unit,
     onDeleteItem: (CloudItem) -> Unit,
     onUploadClick: () -> Unit,
     onCreateFolder: (String) -> Unit,
@@ -126,6 +128,8 @@ fun FileBrowserScreen(
     var showAddMenu by remember { mutableStateOf(false) }
     var showMkdirDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<CloudItem?>(null) }
+    var renameInput by remember { mutableStateOf("") }
     var confirmDeleteItem by remember { mutableStateOf<CloudItem?>(null) }
 
     val thumbnails = remember { mutableStateMapOf<String, Bitmap>() }
@@ -439,6 +443,10 @@ fun FileBrowserScreen(
                                     onClick = { onItemClick(item) },
                                     onDownload = { onDownloadItem(item) },
                                     onOpenWith = { onOpenWithItem(item) },
+                                    onRename = {
+                                        renameTarget = item
+                                        renameInput = item.name
+                                    },
                                     onDelete = { confirmDeleteItem = item }
                                 )
                             }
@@ -478,6 +486,42 @@ fun FileBrowserScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showMkdirDialog = false }) {
+                    Text("ยกเลิก")
+                }
+            }
+        )
+    }
+
+    renameTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("เปลี่ยนชื่อ") },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    label = { Text("ชื่อใหม่") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = renameInput.trim()
+                        if (trimmed.isNotBlank() && trimmed != target.name) {
+                            renameTarget = null
+                            onRenameItem(target, trimmed)
+                        } else {
+                            renameTarget = null
+                        }
+                    }
+                ) {
+                    Text("บันทึก")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) {
                     Text("ยกเลิก")
                 }
             }
@@ -556,6 +600,7 @@ private fun CloudFileRow(
     onClick: () -> Unit,
     onDownload: () -> Unit,
     onOpenWith: () -> Unit,
+    onRename: () -> Unit,
     onDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -665,6 +710,14 @@ private fun CloudFileRow(
                     )
                 }
                 if (allowWrite) {
+                    DropdownMenuItem(
+                        text = { Text("เปลี่ยนชื่อ") },
+                        leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            onRename()
+                        }
+                    )
                     DropdownMenuItem(
                         text = { Text("ลบ", color = MaterialTheme.colorScheme.error) },
                         leadingIcon = {

@@ -833,6 +833,23 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun renameItem(item: CloudItem, newName: String, onToast: (String) -> Unit) {
+        if (!_state.value.isConnected) return
+        val clean = newName.trim()
+        if (clean.isBlank() || clean == item.name) return
+        val targetFolder = _state.value.currentPath
+        viewModelScope.launch {
+            runCatching { withAutoReconnect { client -> client.renameItem(item.path, clean) } }
+                .onSuccess { renamed ->
+                    onToast("เปลี่ยนชื่อเป็น ${renamed.name} แล้ว")
+                    loadDirectory(targetFolder)
+                }
+                .onFailure { e ->
+                    onToast("เปลี่ยนชื่อไม่สำเร็จ: ${e.message}")
+                }
+        }
+    }
+
     fun disconnect() {
         autoReconnectLoopJob?.cancel()
         loadDirJob?.cancel()

@@ -621,4 +621,56 @@ class SafCloudStorage(
             DocumentFile.fromSingleUri(context, target.uri)?.delete() == true
         }
     }
+
+    override fun rename(relativePath: String, newName: String): CloudItem? {
+        val cleanName = newName.trim()
+        if (!CloudProtocol.isSafeSingleName(cleanName)) return null
+        val target = resolveDocumentUri(relativePath) ?: return null
+        val parentPath = if (relativePath.contains('/')) relativePath.substringBeforeLast('/') else ""
+        val newPath = if (parentPath.isBlank()) cleanName else "$parentPath/$cleanName"
+        if (newPath == relativePath) {
+            return target.toCloudItem(relativePath)
+        }
+
+        val renamedUri = runCatching {
+            DocumentsContract.renameDocument(context.contentResolver, target.uri, cleanName)
+        }.getOrNull() ?: run {
+            val doc = DocumentFile.fromSingleUri(context, target.uri)
+            if (doc != null && doc.renameTo(cleanName)) doc.uri else null
+        } ?: return null
+
+        invalidatePath(relativePath)
+        invalidatePath(newPath)
+
+        val newDocId = runCatching { DocumentsContract.getDocumentId(renamedUri) }.getOrDefault("")
+        val effectiveMime = if (target.isDirectory) {
+            "inode/directory"
+        } else {
+            CloudProtocol.guessMimeType(cleanName).takeIf { it != "application/octet-stream" }
+                ?: target.mimeType.ifBlank { "application/octet-stream" }
+        }
+        val now = System.currentTimeMillis()
+        if (newDocId.isNotBlank()) {
+            putCachedDoc(
+                newPath,
+                ResolvedDoc(
+                    uri = renamedUri,
+                    documentId = newDocId,
+                    name = cleanName,
+                    isDirectory = target.isDirectory,
+                    size = target.size,
+                    lastModified = now,
+                    mimeType = effectiveMime
+                )
+            )
+        }
+        return CloudItem(
+            name = cleanName,
+            path = newPath,
+            isDirectory = target.isDirectory,
+            size = if (target.isDirectory) 0L else target.size,
+            lastModified = now,
+            mimeType = effectiveMime
+        )
+    }
 }

@@ -347,6 +347,37 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         notifyChildrenChanged(rootId, parentPathOf(relPath))
     }
 
+    override fun renameDocument(documentId: String, displayName: String): String {
+        val ctx = appContext()
+        val (rootId, relPath) = decodeDocId(documentId)
+        if (relPath.isBlank()) {
+            throw FileNotFoundException("ไม่สามารถเปลี่ยนชื่อโฟลเดอร์หลักได้")
+        }
+        val safeName = CloudProtocol.sanitizeFileName(displayName)
+        if (!CloudProtocol.isSafeSingleName(safeName)) {
+            throw FileNotFoundException("ชื่อใหม่ไม่ถูกต้อง")
+        }
+
+        val (renamed, allowWrite) = try {
+            runBlocking(Dispatchers.IO) {
+                CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                    if (!session.serverInfo.allowWrite) {
+                        throw SecurityException("เซิร์ฟเวอร์เปิดโหมดอ่านอย่างเดียว")
+                    }
+                    val updated = session.client.renameItem(relPath, safeName)
+                    updated to session.serverInfo.allowWrite
+                }
+            }
+        } catch (e: Exception) {
+            throw FileNotFoundException("เปลี่ยนชื่อไม่สำเร็จ: ${e.message}")
+        }
+
+        invalidateMeta(documentId)
+        putMeta(rootId, renamed, allowWrite)
+        notifyChildrenChanged(rootId, parentPathOf(relPath))
+        return encodeDocId(rootId, renamed.path)
+    }
+
     override fun openDocumentThumbnail(
         documentId: String,
         sizeHint: Point?,
@@ -491,14 +522,18 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         var flags = 0
         if (item.isDirectory) {
             if (allowWrite) {
-                flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_SUPPORTS_DELETE
+                flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE or
+                    Document.FLAG_SUPPORTS_RENAME or
+                    Document.FLAG_SUPPORTS_DELETE
             }
         } else {
             if (CloudProtocol.isImageMime(mime, item.name) || CloudProtocol.isVideoMime(mime, item.name)) {
                 flags = flags or Document.FLAG_SUPPORTS_THUMBNAIL
             }
             if (allowWrite) {
-                flags = flags or Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_DELETE
+                flags = flags or Document.FLAG_SUPPORTS_WRITE or
+                    Document.FLAG_SUPPORTS_RENAME or
+                    Document.FLAG_SUPPORTS_DELETE
             }
         }
 

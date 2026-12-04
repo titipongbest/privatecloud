@@ -26,4 +26,5 @@ interface CloudStorage {
         writer: (OutputStream) -> Long
     ): CloudItem?
     fun delete(relativePath: String): Boolean
+    fun rename(relativePath: String, newName: String): CloudItem? = null
 }

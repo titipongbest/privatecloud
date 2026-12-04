@@ -100,6 +100,16 @@ class LocalDiskCloudStorage(private val rootDir: File) : CloudStorage {
         val f = resolveFile(relativePath) ?: return false
         return f.deleteRecursively()
     }
+
+    override fun rename(relativePath: String, newName: String): CloudItem? {
+        val src = resolveFile(relativePath) ?: return null
+        if (!src.exists()) return null
+        val parentPath = relativePath.substringBeforeLast('/', "").takeIf { relativePath.contains('/') } ?: ""
+        val dst = File(src.parentFile, newName)
+        if (dst.exists()) return null
+        if (!src.renameTo(dst)) return null
+        return toItem(dst, parentPath)
+    }
 }
 
 class CloudServerClientTest {
@@ -452,6 +462,56 @@ class CloudServerClientTest {
         } finally {
             tunnel.stop()
             proc.destroyForcibly()
+        }
+    }
+
+    @Test
+    fun `rename file and folder via api rename endpoint`() {
+        val baseUrl = "http://127.0.0.1:${server.actualPort}"
+        File(tempRoot, "old_photo.jpg").writeText("jpgdata")
+
+        // Rename file
+        client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/rename?path=old_photo.jpg&name=renamed_photo.jpg")
+                .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                .post(ByteArray(0).toRequestBody(null))
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val item = CloudProtocol.json.decodeFromString<CloudItem>(resp.body!!.string())
+            assertEquals("renamed_photo.jpg", item.name)
+            assertEquals("renamed_photo.jpg", item.path)
+            assertTrue(File(tempRoot, "renamed_photo.jpg").exists())
+            assertTrue(!File(tempRoot, "old_photo.jpg").exists())
+        }
+
+        // Rename folder
+        File(tempRoot, "OldDir").mkdirs()
+        client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/rename?path=OldDir&name=NewDir")
+                .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                .post(ByteArray(0).toRequestBody(null))
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val item = CloudProtocol.json.decodeFromString<CloudItem>(resp.body!!.string())
+            assertEquals("NewDir", item.name)
+            assertTrue(item.isDirectory)
+            assertTrue(File(tempRoot, "NewDir").isDirectory)
+        }
+
+        // Read-only rejection
+        allowWrite = false
+        client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/rename?path=NewDir&name=Blocked")
+                .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                .post(ByteArray(0).toRequestBody(null))
+                .build()
+        ).execute().use { resp ->
+            assertEquals(403, resp.code)
         }
     }
 }

@@ -188,6 +188,29 @@ class CloudRequestHandler(
                     jsonResponse(201, "Created", CloudProtocol.json.encodeToString(saved))
                 }
 
+                rawMethod == "POST" && path == "/api/rename" -> {
+                    if (!config.allowWrite) {
+                        return forbidden("เซิร์ฟเวอร์เปิดโหมดอ่านอย่างเดียว")
+                    }
+                    val safePath = CloudProtocol.normalizeSafePath(queryParams["path"])
+                        ?: return badRequest("เส้นทางไฟล์ไม่ถูกต้อง")
+                    if (safePath.isEmpty()) {
+                        return badRequest("ไม่สามารถเปลี่ยนชื่อโฟลเดอร์หลักได้")
+                    }
+                    val newName = queryParams["name"]?.trim()
+                    if (!CloudProtocol.isSafeSingleName(newName)) {
+                        return badRequest("ชื่อใหม่ไม่ถูกต้อง")
+                    }
+                    val renamed = storage.rename(safePath, newName!!)
+                        ?: return jsonResponse(
+                            500,
+                            "Internal Server Error",
+                            CloudProtocol.json.encodeToString(ApiMessage(false, "เปลี่ยนชื่อไม่สำเร็จ หรือมีชื่อซ้ำอยู่แล้ว"))
+                        )
+                    onLog("เปลี่ยนชื่อ: $safePath -> ${renamed.path}")
+                    jsonResponse(200, "OK", CloudProtocol.json.encodeToString(renamed))
+                }
+
                 rawMethod == "DELETE" && path == "/api/file" -> {
                     if (!config.allowWrite) {
                         return forbidden("เซิร์ฟเวอร์เปิดโหมดอ่านอย่างเดียว")
