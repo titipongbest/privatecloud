@@ -417,26 +417,48 @@ class NsdDiscoveryManager(context: Context) {
     ) {
         scanScope.launch {
             try {
-                val targetIps = linkedSetOf<String>()
-                targetIps.add("127.0.0.1")
+                // Fast priority pass: check loopback (same-device testing) and Hotspot/Router gateways FIRST (<50ms!)
+                val priorityTargets = linkedSetOf("127.0.0.1")
+                for (iface in initialInterfaces.take(2)) {
+                    priorityTargets.addAll(iface.gatewayIps)
+                    priorityTargets.add(iface.ip)
+                }
+                for (fastIp in priorityTargets) {
+                    if (!isActive) return@launch
+                    val matchingIface = initialInterfaces.firstOrNull {
+                        fastIp != "127.0.0.1" && LanSubnetUtils.isSameSubnet(it.address, fastIp, it.prefixLength)
+                    }
+                    if (isBoundTcpPortOpen(fastIp, CloudProtocol.DEFAULT_PORT, 500, matchingIface)) {
+                        probeHttpPing(fastIp, CloudProtocol.DEFAULT_PORT)
+                    } else if (isBoundTcpPortOpen(fastIp, CloudProtocol.DEFAULT_PORT + 1, 500, matchingIface)) {
+                        probeHttpPing(fastIp, CloudProtocol.DEFAULT_PORT + 1)
+                    }
+                }
 
+                // Full CIDR subnet scan using pre-collected interfaces (zero Binder IPC inside loop!)
+                val subnetPairs = mutableListOf<Pair<String, ClientLanInterface>>()
+                val seen = priorityTargets.toMutableSet()
                 for (iface in initialInterfaces.take(2)) {
                     val generated = LanSubnetUtils.generateScanTargets(
                         localAddr = iface.address,
                         prefixLength = iface.prefixLength,
                         priorityGateways = iface.gatewayIps,
-                        maxHosts = 1024
+                        maxHosts = 512
                     )
-                    targetIps.addAll(generated)
+                    for (ip in generated) {
+                        if (seen.add(ip)) {
+                            subnetPairs.add(ip to iface)
+                        }
+                    }
                 }
 
-                val semaphore = Semaphore(64)
-                // Pass 1: Fast scan on primary default port (8080) — loopback & Hotspot gateways run first!
-                val pass1Jobs = targetIps.map { candidateIp ->
+                // Keep semaphore at 24 so Dispatchers.IO always has plenty of free threads for OkHttp/UDP/Cloud!
+                val semaphore = Semaphore(24)
+                val pass1Jobs = subnetPairs.map { (candidateIp, iface) ->
                     launch {
                         semaphore.withPermit {
                             if (!isActive) return@withPermit
-                            if (isBoundTcpPortOpen(candidateIp, CloudProtocol.DEFAULT_PORT, 750)) {
+                            if (isBoundTcpPortOpen(candidateIp, CloudProtocol.DEFAULT_PORT, 650, iface)) {
                                 probeHttpPing(candidateIp, CloudProtocol.DEFAULT_PORT)
                             }
                         }
@@ -446,11 +468,11 @@ class NsdDiscoveryManager(context: Context) {
 
                 // Pass 2: Fallback port (8081) only if nothing found yet on 8080
                 if (_servers.value.isEmpty() && isActive) {
-                    val pass2Jobs = targetIps.take(260).map { candidateIp ->
+                    val pass2Jobs = subnetPairs.take(254).map { (candidateIp, iface) ->
                         launch {
                             semaphore.withPermit {
                                 if (!isActive) return@withPermit
-                                if (isBoundTcpPortOpen(candidateIp, CloudProtocol.DEFAULT_PORT + 1, 700)) {
+                                if (isBoundTcpPortOpen(candidateIp, CloudProtocol.DEFAULT_PORT + 1, 600, iface)) {
                                     probeHttpPing(candidateIp, CloudProtocol.DEFAULT_PORT + 1)
                                 }
                             }
@@ -494,12 +516,21 @@ class NsdDiscoveryManager(context: Context) {
         }
     }
 
-    private fun isBoundTcpPortOpen(ip: String, port: Int, timeoutMs: Int): Boolean {
+    private fun isBoundTcpPortOpen(
+        ip: String,
+        port: Int,
+        timeoutMs: Int,
+        iface: ClientLanInterface?
+    ): Boolean {
         return runCatching {
             Socket().use { socket ->
                 val addr = InetAddress.getByName(ip)
-                if (!addr.isLoopbackAddress) {
-                    LanNetworkRouter.bindTcpSocketForTarget(appContext, socket, addr)
+                if (!addr.isLoopbackAddress && iface != null) {
+                    if (iface.network != null) {
+                        runCatching { iface.network.bindSocket(socket) }
+                    } else {
+                        runCatching { socket.bind(InetSocketAddress(iface.address, 0)) }
+                    }
                 }
                 socket.connect(InetSocketAddress(addr, port), timeoutMs)
                 true

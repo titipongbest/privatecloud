@@ -70,8 +70,24 @@ object LanNetworkRouter {
         }
     }
 
+    @Volatile
+    private var cachedInterfaces: List<ClientLanInterface> = emptyList()
+    @Volatile
+    private var cachedAtMs: Long = 0L
+
+    fun collectLanInterfaces(context: Context, forceRefresh: Boolean = false): List<ClientLanInterface> {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && cachedInterfaces.isNotEmpty() && now - cachedAtMs < 2000L) {
+            return cachedInterfaces
+        }
+        val fresh = collectLanInterfacesUncached(context)
+        cachedInterfaces = fresh
+        cachedAtMs = now
+        return fresh
+    }
+
     @Suppress("DEPRECATION")
-    fun collectLanInterfaces(context: Context): List<ClientLanInterface> {
+    private fun collectLanInterfacesUncached(context: Context): List<ClientLanInterface> {
         val appCtx = context.applicationContext
         val byIp = HashMap<String, ClientLanInterface>()
         val cellularNames = mutableSetOf<String>()

@@ -79,7 +79,6 @@ class TwoAppCrossProcessEmulatorTest {
         device.executeShellCommand("pm grant $serverPkg android.permission.NEARBY_WIFI_DEVICES")
         device.executeShellCommand("pm grant $clientPkg android.permission.NEARBY_WIFI_DEVICES")
         device.executeShellCommand("am force-stop $serverPkg")
-        device.executeShellCommand("am force-stop $clientPkg")
 
         // 1. Launch REAL PocketCloud Server APK
         Log.i(tag, "Launching real PocketCloud Server APK...")
