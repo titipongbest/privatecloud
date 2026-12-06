@@ -324,7 +324,7 @@ class CloudServerService : Service() {
             } else null
 
             if (loopbackOk && itemCount != null) {
-                val msg = "HTTPS (TLS) พอร์ต $actualPort พร้อม • พบไฟล์/โฟลเดอร์ $itemCount รายการ"
+                val msg = "ตรวจสอบตัวเองผ่าน: HTTPS (TLS) พอร์ต $actualPort พร้อม • พบไฟล์/โฟลเดอร์ $itemCount รายการ"
                 ServerStateRepository.updateDiagnostics(true, msg)
                 ServerStateRepository.addLog(msg)
             } else {
