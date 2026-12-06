@@ -70,7 +70,8 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         private const val MAX_META_CACHE = 20_000
         private const val DIR_CACHE_TTL_MS = 8_000L
         private const val MAX_DIR_CACHE = 60
-        private const val READ_AHEAD_CHUNK_BYTES = 256 * 1024
+        private const val READ_AHEAD_CHUNK_BYTES = 512 * 1024
+        private const val PROXY_IO_POOL_SIZE = 4
 
         fun encodeDocId(rootId: String, relativePath: String): String {
             val clean = relativePath.trim('/')
@@ -104,38 +105,50 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
 
     private val metaCache = ConcurrentHashMap<String, CachedDocMeta>()
     private val dirListCache = ConcurrentHashMap<String, CachedDirList>()
-    private var proxyThread: HandlerThread? = null
-    private var proxyHandler: Handler? = null
+    private val proxyThreads = arrayOfNulls<HandlerThread>(PROXY_IO_POOL_SIZE)
+    private val proxyHandlers = arrayOfNulls<Handler>(PROXY_IO_POOL_SIZE)
+    private val proxyPoolNext = java.util.concurrent.atomic.AtomicInteger(0)
 
     override fun onCreate(): Boolean {
-        val thread = HandlerThread("PocketCloudSafIO").apply { start() }
-        proxyThread = thread
-        proxyHandler = Handler(thread.looper)
+        ensureIoPool()
         return true
     }
 
     override fun shutdown() {
         metaCache.clear()
         dirListCache.clear()
-        runCatching { proxyThread?.quitSafely() }
-        proxyThread = null
-        proxyHandler = null
+        synchronized(this) {
+            for (i in 0 until PROXY_IO_POOL_SIZE) {
+                runCatching { proxyThreads[i]?.quitSafely() }
+                proxyThreads[i] = null
+                proxyHandlers[i] = null
+            }
+        }
         super.shutdown()
     }
 
     private fun appContext(): Context =
         context?.applicationContext ?: throw IllegalStateException("DocumentsProvider context unavailable")
 
-    private fun ensureIoHandler(): Handler {
-        proxyHandler?.let { return it }
+    private fun ensureIoPool() {
         synchronized(this) {
-            proxyHandler?.let { return it }
-            val thread = HandlerThread("PocketCloudSafIO").apply { start() }
-            val h = Handler(thread.looper)
-            proxyThread = thread
-            proxyHandler = h
-            return h
+            for (i in 0 until PROXY_IO_POOL_SIZE) {
+                if (proxyHandlers[i] == null || proxyThreads[i]?.isAlive != true) {
+                    val t = HandlerThread("PocketCloudSafIO-$i").apply { start() }
+                    proxyThreads[i] = t
+                    proxyHandlers[i] = Handler(t.looper)
+                }
+            }
         }
+    }
+
+    private fun ensureIoHandler(): Handler {
+        val idx = (proxyPoolNext.getAndIncrement() and 0x7FFFFFFF) % PROXY_IO_POOL_SIZE
+        proxyHandlers[idx]?.let { h ->
+            if (proxyThreads[idx]?.isAlive == true) return h
+        }
+        ensureIoPool()
+        return proxyHandlers[idx]!!
     }
 
     private fun putMeta(rootId: String, item: CloudItem, allowWrite: Boolean) {
