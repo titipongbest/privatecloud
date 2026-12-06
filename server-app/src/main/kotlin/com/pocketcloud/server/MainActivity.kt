@@ -100,6 +100,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         ServerStateRepository.revalidateSharedFolder(applicationContext)
         ServerStateRepository.refreshNetworkInfo()
+        if (!ServerStateRepository.state.value.isRunning) {
+            CloudServerService.cancelNotification(applicationContext)
+        }
     }
 
     private fun startServerWithPermissionCheck() {

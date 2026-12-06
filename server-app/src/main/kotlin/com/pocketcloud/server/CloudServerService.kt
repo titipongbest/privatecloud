@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CloudServerService : Service() {
 
@@ -52,10 +53,18 @@ class CloudServerService : Service() {
         }
 
         fun stop(context: Context) {
+            val appCtx = context.applicationContext
             runCatching {
-                context.applicationContext.stopService(
-                    Intent(context.applicationContext, CloudServerService::class.java)
-                )
+                appCtx.stopService(Intent(appCtx, CloudServerService::class.java))
+            }
+            cancelNotification(appCtx)
+        }
+
+        fun cancelNotification(context: Context) {
+            runCatching {
+                context.applicationContext
+                    .getSystemService(NotificationManager::class.java)
+                    ?.cancel(NOTIFICATION_ID)
             }
         }
     }
@@ -70,6 +79,8 @@ class CloudServerService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var startedAt: Long = 0L
     private var receiverRegistered = false
+    private val activeSession = AtomicBoolean(false)
+    private val notifLock = Any()
 
     private val diagClient = OkHttpClient.Builder()
         .connectTimeout(2, TimeUnit.SECONDS)
@@ -79,8 +90,7 @@ class CloudServerService : Service() {
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_STOP_BROADCAST) {
-                stopServerComponents()
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopAndRemoveNotification()
                 stopSelf()
             }
         }
@@ -112,7 +122,7 @@ class CloudServerService : Service() {
         }
 
         if (intent == null) {
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopAndRemoveNotification()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -123,8 +133,7 @@ class CloudServerService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         ServerStateRepository.addLog("หยุดเซิร์ฟเวอร์อัตโนมัติตามข้อจำกัดเวลาของระบบ")
-        stopServerComponents()
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopAndRemoveNotification()
         stopSelf(startId)
     }
 
@@ -133,9 +142,17 @@ class CloudServerService : Service() {
             runCatching { unregisterReceiver(stopReceiver) }
             receiverRegistered = false
         }
-        stopServerComponents()
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopAndRemoveNotification()
         super.onDestroy()
+    }
+
+    private fun stopAndRemoveNotification() {
+        activeSession.set(false)
+        stopServerComponents()
+        synchronized(notifLock) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            cancelNotification(this)
+        }
     }
 
     private fun enterForegroundSafe(contentText: String): Boolean {
@@ -203,6 +220,7 @@ class CloudServerService : Service() {
             httpServer = server
 
             val actualPort = server.actualPort
+            activeSession.set(true)
             ServerStateRepository.setRunning(true, actualPort = actualPort, error = null)
             ServerStateRepository.addLog("เปิด HTTP Server แล้วที่พอร์ต $actualPort (โฟลเดอร์: ${state.folderName})")
 
@@ -234,7 +252,9 @@ class CloudServerService : Service() {
                 onStatusChanged = { online, statusMsg ->
                     ServerStateRepository.updateCloudStatus(online, statusMsg)
                     ServerStateRepository.addLog(statusMsg)
-                    updateOngoingNotification(actualPort)
+                    if (activeSession.get()) {
+                        updateOngoingNotification(actualPort)
+                    }
                 }
             )
             cloudSignaling = signaling
@@ -263,8 +283,7 @@ class CloudServerService : Service() {
         } catch (e: Exception) {
             ServerStateRepository.addLog("เปิดเซิร์ฟเวอร์ไม่สำเร็จ: ${e.message}")
             ServerStateRepository.setRunning(false, error = "เปิดเซิร์ฟเวอร์ไม่สำเร็จ: ${e.message}")
-            stopServerComponents()
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopAndRemoveNotification()
             stopSelf()
         }
     }
@@ -302,6 +321,7 @@ class CloudServerService : Service() {
             var previousIps = NetworkUtils.getLocalIpAddresses(applicationContext)
             while (isActive) {
                 delay(4000L)
+                if (!isActive || !activeSession.get()) break
                 val currentIps = NetworkUtils.getLocalIpAddresses(applicationContext)
                 if (currentIps != previousIps) {
                     previousIps = currentIps
@@ -315,19 +335,23 @@ class CloudServerService : Service() {
     }
 
     private fun updateOngoingNotification(actualPort: Int) {
-        val cur = ServerStateRepository.state.value
-        val codeStr = CloudCrypto.formatCloudCodeDisplay(cur.cloudCode)
-        val lanPart = cur.localUrls.firstOrNull() ?: "พอร์ต $actualPort"
-        val summary = "Cloud ID: $codeStr | $lanPart"
-        runCatching {
-            getSystemService(NotificationManager::class.java)?.notify(
-                NOTIFICATION_ID,
-                buildNotification(summary)
-            )
+        synchronized(notifLock) {
+            if (!activeSession.get() || !ServerStateRepository.state.value.isRunning) return
+            val cur = ServerStateRepository.state.value
+            val codeStr = CloudCrypto.formatCloudCodeDisplay(cur.cloudCode)
+            val lanPart = cur.localUrls.firstOrNull() ?: "พอร์ต $actualPort"
+            val summary = "Cloud ID: $codeStr | $lanPart"
+            runCatching {
+                getSystemService(NotificationManager::class.java)?.notify(
+                    NOTIFICATION_ID,
+                    buildNotification(summary)
+                )
+            }
         }
     }
 
     private fun stopServerComponents() {
+        activeSession.set(false)
         serviceScope?.cancel()
         serviceScope = null
         relayTunnel?.stop()
