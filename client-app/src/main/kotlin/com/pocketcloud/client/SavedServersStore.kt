@@ -19,6 +19,7 @@ class SavedServersStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("pocketcloud_client_prefs", Context.MODE_PRIVATE)
     private val key = "saved_servers_v2_json"
+    private val autoConnectKey = "auto_connect_server_v1_json"
 
     fun loadAll(): List<SavedServer> {
         val raw = prefs.getString(key, null) ?: return emptyList()
@@ -26,6 +27,21 @@ class SavedServersStore(context: Context) {
             CloudProtocol.json.decodeFromString<List<SavedServer>>(raw)
                 .sortedByDescending { it.lastConnectedAt }
         }.getOrDefault(emptyList())
+    }
+
+    fun getAutoConnectServer(): SavedServer? {
+        val raw = prefs.getString(autoConnectKey, null) ?: return null
+        return runCatching {
+            CloudProtocol.json.decodeFromString<SavedServer>(raw)
+        }.getOrNull()
+    }
+
+    fun setAutoConnectServer(server: SavedServer?) {
+        if (server == null) {
+            prefs.edit().remove(autoConnectKey).apply()
+        } else {
+            prefs.edit().putString(autoConnectKey, CloudProtocol.json.encodeToString(server)).apply()
+        }
     }
 
     fun save(server: SavedServer): List<SavedServer> {
@@ -45,6 +61,14 @@ class SavedServersStore(context: Context) {
         val removed = current.filter { it.address.equals(address, ignoreCase = true) }
         val updated = current.filterNot { it.address.equals(address, ignoreCase = true) }
         prefs.edit().putString(key, CloudProtocol.json.encodeToString(updated)).apply()
+        val auto = getAutoConnectServer()
+        if (auto != null && removed.any {
+                it.address.equals(auto.address, ignoreCase = true) ||
+                    (auto.cloudId.isNotBlank() && it.cloudId.equals(auto.cloudId, ignoreCase = true))
+            }
+        ) {
+            setAutoConnectServer(null)
+        }
         for (s in removed) {
             CloudSessionPool.unmountRoot(appContext, CloudSessionPool.rootIdFor(s))
         }

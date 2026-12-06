@@ -397,11 +397,17 @@ class CloudApiClient(
     suspend fun downloadToPublicDownloads(
         context: Context,
         item: CloudItem,
+        relativeSubDir: String = "",
         onProgress: (Long, Long) -> Unit = { _, _ -> }
     ): String = withContext(Dispatchers.IO) {
         val encoded = CloudProtocol.urlEncode(item.path)
         val req = requestBuilder("/api/download?path=$encoded").get().build()
         val safeDisplayName = CloudProtocol.sanitizeFileName(item.name)
+        val cleanSubDir = relativeSubDir
+            .split('/')
+            .map { CloudProtocol.sanitizeFileName(it) }
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+            .joinToString("/")
 
         okHttp.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -412,10 +418,15 @@ class CloudApiClient(
             val mime = item.mimeType.ifBlank { CloudProtocol.guessMimeType(item.name) }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val relDir = if (cleanSubDir.isEmpty()) {
+                    "${Environment.DIRECTORY_DOWNLOADS}/PocketCloud"
+                } else {
+                    "${Environment.DIRECTORY_DOWNLOADS}/PocketCloud/$cleanSubDir"
+                }
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, safeDisplayName)
                     put(MediaStore.Downloads.MIME_TYPE, mime)
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PocketCloud")
+                    put(MediaStore.Downloads.RELATIVE_PATH, relDir)
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val resolver = context.contentResolver
@@ -449,13 +460,16 @@ class CloudApiClient(
                     runCatching { resolver.delete(uri, null, null) }
                     throw e
                 }
-                "Downloads/PocketCloud/$safeDisplayName"
+                if (cleanSubDir.isEmpty()) "Downloads/PocketCloud/$safeDisplayName"
+                else "Downloads/PocketCloud/$cleanSubDir/$safeDisplayName"
             } else {
                 @Suppress("DEPRECATION")
-                val dir = File(
+                val baseDir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                     "PocketCloud"
-                ).apply { mkdirs() }
+                )
+                val dir = if (cleanSubDir.isEmpty()) baseDir else File(baseDir, cleanSubDir)
+                dir.mkdirs()
                 val outFile = File(dir, safeDisplayName)
                 try {
                     FileOutputStream(outFile).use { output ->
@@ -508,26 +522,30 @@ class CloudApiClient(
         context: Context,
         parentPath: String,
         sourceUri: Uri,
+        overrideName: String? = null,
+        overrideSize: Long = -1L,
         onProgress: (Long, Long) -> Unit = { _, _ -> }
     ): CloudItem = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
-        var fileName = "upload_${System.currentTimeMillis()}"
-        var fileSize = -1L
+        var fileName = overrideName?.takeIf { it.isNotBlank() } ?: "upload_${System.currentTimeMillis()}"
+        var fileSize = overrideSize
 
-        runCatching {
-            resolver.query(sourceUri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                        if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                            cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { fileName = it }
-                        }
-                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                            fileSize = cursor.getLong(sizeIdx)
+        if (overrideName.isNullOrBlank() || fileSize < 0L) {
+            runCatching {
+                resolver.query(sourceUri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                    ?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (overrideName.isNullOrBlank() && nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                                cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { fileName = it }
+                            }
+                            if (fileSize < 0L && sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                                fileSize = cursor.getLong(sizeIdx)
+                            }
                         }
                     }
-                }
+            }
         }
 
         if (fileSize < 0L) {

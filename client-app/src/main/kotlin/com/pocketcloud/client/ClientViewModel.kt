@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pocketcloud.client.ui.PreviewContent
@@ -18,6 +20,7 @@ import com.pocketcloud.shared.CloudItem
 import com.pocketcloud.shared.CloudProtocol
 import com.pocketcloud.shared.ServerInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -90,6 +94,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     private var previewJob: Job? = null
     private var autoReconnectLoopJob: Job? = null
     private var handledInitialDeepLink = false
+    private var attemptedAutoConnect = false
 
     private val reconnectMutex = Mutex()
     private val thumbnailSemaphore = Semaphore(2)
@@ -97,16 +102,31 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         val saved = savedStore.loadAll()
-        val first = saved.firstOrNull()
+        val preferred = savedStore.getAutoConnectServer() ?: saved.firstOrNull()
         _state.update {
             it.copy(
                 savedServers = saved,
-                addressInput = first?.address.orEmpty(),
-                pinInput = first?.pin.orEmpty()
+                addressInput = preferred?.address.orEmpty(),
+                pinInput = preferred?.pin.orEmpty()
             )
         }
         registerNetworkMonitor()
         discoveryManager.startDiscovery()
+    }
+
+    /** เชื่อมต่อคลาวด์เดิมที่จำไว้อัตโนมัติตอนเปิดแอป (จะจำไว้จนกว่าผู้ใช้จะกดตัดการเชื่อมต่อเอง) */
+    fun tryAutoConnectIfRemembered() {
+        if (attemptedAutoConnect) return
+        attemptedAutoConnect = true
+        val snap = _state.value
+        if (snap.isConnected || snap.isConnecting) return
+        val remembered = savedStore.getAutoConnectServer() ?: return
+        connect(
+            rawInput = remembered.address,
+            rawPin = remembered.pin,
+            explicitCloudId = remembered.cloudId,
+            hintUrl = remembered.address.takeIf { it.startsWith("http", ignoreCase = true) }.orEmpty()
+        )
     }
 
     private fun registerNetworkMonitor() {
@@ -319,6 +339,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                     cloudId = spec.cloudId
                 )
                 val updatedSaved = savedStore.save(savedEntry)
+                savedStore.setAutoConnectServer(savedEntry)
                 CloudSessionPool.registerUiSession(
                     context = appContext,
                     server = savedEntry,
@@ -730,6 +751,10 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun downloadItemToPublic(item: CloudItem, onToast: (String) -> Unit) {
+        if (item.isDirectory) {
+            downloadItemsToPublic(listOf(item), onToast)
+            return
+        }
         if (!_state.value.isConnected) return
         viewModelScope.launch {
             _state.update {
@@ -750,6 +775,85 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 _state.update { it.copy(transferProgress = null) }
                 onToast("ดาวน์โหลดไม่สำเร็จ: ${e.message}")
             }
+        }
+    }
+
+    /** ดาวน์โหลดหลายรายการพร้อมกัน รองรับทั้งไฟล์และโฟลเดอร์ (แตกโฟลเดอร์ย่อยและเก็บโครงสร้างโฟลเดอร์ลง Downloads/PocketCloud) */
+    fun downloadItemsToPublic(items: List<CloudItem>, onToast: (String) -> Unit) {
+        if (!_state.value.isConnected || items.isEmpty()) return
+        if (items.size == 1 && !items.first().isDirectory) {
+            downloadItemToPublic(items.first(), onToast)
+            return
+        }
+        viewModelScope.launch {
+            _state.update {
+                it.copy(transferProgress = TransferProgress("กำลังรวบรวมรายการที่จะดาวน์โหลด...", 0L, -1L))
+            }
+            val queue = ArrayList<Pair<CloudItem, String>>()
+            val walkResult = runCatching {
+                suspend fun collectFolder(dir: CloudItem, subDir: String) {
+                    val listing = withAutoReconnect { client -> client.listFiles(dir.path) }
+                    for (child in listing.items) {
+                        if (child.isDirectory) {
+                            val nextSub = if (subDir.isEmpty()) child.name else "$subDir/${child.name}"
+                            collectFolder(child, nextSub)
+                        } else {
+                            queue.add(child to subDir)
+                        }
+                    }
+                }
+                for (item in items) {
+                    if (item.isDirectory) {
+                        collectFolder(item, item.name)
+                    } else {
+                        queue.add(item to "")
+                    }
+                }
+            }
+            if (walkResult.isFailure) {
+                _state.update { it.copy(transferProgress = null) }
+                onToast("อ่านรายการโฟลเดอร์ไม่สำเร็จ: ${walkResult.exceptionOrNull()?.message}")
+                return@launch
+            }
+            if (queue.isEmpty()) {
+                _state.update { it.copy(transferProgress = null) }
+                onToast("ไม่มีไฟล์ภายในรายการที่เลือก")
+                return@launch
+            }
+
+            var successCount = 0
+            var failedCount = 0
+            var lastError: String? = null
+            val totalFiles = queue.size
+            for ((idx, pair) in queue.withIndex()) {
+                val (fileItem, subDir) = pair
+                val label = "กำลังดาวน์โหลด (${idx + 1}/$totalFiles) ${fileItem.name}"
+                _state.update {
+                    it.copy(transferProgress = TransferProgress(label, 0L, fileItem.size))
+                }
+                val res = runCatching {
+                    withAutoReconnect { client ->
+                        client.downloadToPublicDownloads(appContext, fileItem, relativeSubDir = subDir) { done, total ->
+                            _state.update {
+                                it.copy(transferProgress = TransferProgress(label, done, total))
+                            }
+                        }
+                    }
+                }
+                if (res.isSuccess) {
+                    successCount++
+                } else {
+                    failedCount++
+                    lastError = res.exceptionOrNull()?.message
+                }
+            }
+            _state.update { it.copy(transferProgress = null) }
+            val msg = if (failedCount == 0) {
+                "ดาวน์โหลดสำเร็จ $successCount ไฟล์ ลง Downloads/PocketCloud"
+            } else {
+                "ดาวน์โหลดสำเร็จ $successCount/$totalFiles ไฟล์ (ล้มเหลว $failedCount: ${lastError ?: "ผิดพลาด"})"
+            }
+            onToast(msg)
         }
     }
 
@@ -778,29 +882,197 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun uploadPickedUri(pickedUri: Uri, onToast: (String) -> Unit) {
-        if (!_state.value.isConnected) return
+        uploadPickedUris(listOf(pickedUri), onToast)
+    }
+
+    /** อัปโหลดได้หลายไฟล์พร้อมกันไปยังโฟลเดอร์ปัจจุบันบนคลาวด์ */
+    fun uploadPickedUris(pickedUris: List<Uri>, onToast: (String) -> Unit) {
+        if (!_state.value.isConnected || pickedUris.isEmpty()) return
         val targetFolder = _state.value.currentPath
         viewModelScope.launch {
-            _state.update {
-                it.copy(transferProgress = TransferProgress("กำลังอัปโหลดไฟล์ขึ้นคลาวด์...", 0L, -1L))
-            }
-            runCatching {
-                withAutoReconnect { client ->
-                    client.uploadUri(appContext, targetFolder, pickedUri) { done, total ->
-                        _state.update {
-                            it.copy(transferProgress = TransferProgress("กำลังอัปโหลดไฟล์...", done, total))
+            var successCount = 0
+            var failedCount = 0
+            var lastError: String? = null
+            var lastUploadedName = ""
+            val totalFiles = pickedUris.size
+            for ((idx, uri) in pickedUris.withIndex()) {
+                val displayName = withContext(Dispatchers.IO) { queryUriDisplayName(uri) }
+                val label = if (totalFiles == 1) {
+                    "กำลังอัปโหลด $displayName..."
+                } else {
+                    "กำลังอัปโหลด (${idx + 1}/$totalFiles) $displayName"
+                }
+                _state.update {
+                    it.copy(transferProgress = TransferProgress(label, 0L, -1L))
+                }
+                val res = runCatching {
+                    withAutoReconnect { client ->
+                        client.uploadUri(appContext, targetFolder, uri) { done, total ->
+                            _state.update {
+                                it.copy(transferProgress = TransferProgress(label, done, total))
+                            }
                         }
                     }
                 }
-            }.onSuccess { uploaded ->
+                if (res.isSuccess) {
+                    successCount++
+                    lastUploadedName = res.getOrNull()?.name ?: displayName
+                } else {
+                    failedCount++
+                    lastError = res.exceptionOrNull()?.message
+                }
+            }
+            _state.update { it.copy(transferProgress = null) }
+            val msg = when {
+                totalFiles == 1 && successCount == 1 -> "อัปโหลด $lastUploadedName สำเร็จ"
+                failedCount == 0 -> "อัปโหลดสำเร็จ $successCount ไฟล์"
+                else -> "อัปโหลดสำเร็จ $successCount/$totalFiles ไฟล์ (ล้มเหลว $failedCount: ${lastError ?: "ผิดพลาด"})"
+            }
+            onToast(msg)
+            loadDirectory(targetFolder)
+        }
+    }
+
+    private data class LocalTreeFile(
+        val uri: Uri,
+        val name: String,
+        val size: Long,
+        val remoteParentPath: String
+    )
+
+    /** อัปโหลดทั้งโฟลเดอร์ (รวมโฟลเดอร์ย่อยและไฟล์ทั้งหมดข้างใน) ขึ้นคลาวด์ */
+    fun uploadPickedFolderTree(treeUri: Uri, onToast: (String) -> Unit) {
+        if (!_state.value.isConnected) return
+        val baseRemotePath = _state.value.currentPath
+        viewModelScope.launch {
+            _state.update {
+                it.copy(transferProgress = TransferProgress("กำลังสแกนไฟล์ในโฟลเดอร์ที่เลือก...", 0L, -1L))
+            }
+            val scanResult = runCatching {
+                withContext(Dispatchers.IO) {
+                    val resolver = appContext.contentResolver
+                    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                    val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+                    var rootName = "Folder"
+                    resolver.query(rootDocUri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst() && !c.isNull(0)) {
+                            c.getString(0)?.takeIf { it.isNotBlank() }?.let { rootName = it }
+                        }
+                    }
+                    val safeRootName = CloudProtocol.sanitizeFileName(rootName)
+                    val dirsToCreate = ArrayList<Pair<String, String>>() // (parentPath, dirName)
+                    val filesToUpload = ArrayList<LocalTreeFile>()
+
+                    fun walk(parentDocId: String, remoteDirPath: String) {
+                        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                        val proj = arrayOf(
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE,
+                            DocumentsContract.Document.COLUMN_SIZE
+                        )
+                        resolver.query(childrenUri, proj, null, null, null)?.use { c ->
+                            while (c.moveToNext()) {
+                                val docId = c.getString(0) ?: continue
+                                val rawName = c.getString(1)?.takeIf { it.isNotBlank() } ?: continue
+                                val mime = if (c.isNull(2)) "" else c.getString(2).orEmpty()
+                                val size = if (c.isNull(3)) -1L else c.getLong(3)
+                                val safeName = CloudProtocol.sanitizeFileName(rawName)
+                                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                    dirsToCreate.add(remoteDirPath to safeName)
+                                    val nextRemote = if (remoteDirPath.isEmpty()) safeName else "$remoteDirPath/$safeName"
+                                    walk(docId, nextRemote)
+                                } else {
+                                    val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                    filesToUpload.add(LocalTreeFile(fileUri, safeName, size, remoteDirPath))
+                                }
+                            }
+                        }
+                    }
+
+                    dirsToCreate.add(baseRemotePath to safeRootName)
+                    val topRemote = if (baseRemotePath.isEmpty()) safeRootName else "$baseRemotePath/$safeRootName"
+                    walk(rootDocId, topRemote)
+                    Triple(safeRootName, dirsToCreate, filesToUpload)
+                }
+            }
+
+            val (rootName, dirsToCreate, filesToUpload) = scanResult.getOrElse { e ->
                 _state.update { it.copy(transferProgress = null) }
-                onToast("อัปโหลด ${uploaded.name} สำเร็จ")
-                loadDirectory(targetFolder)
-            }.onFailure { e ->
+                onToast("อ่านโฟลเดอร์ที่เลือกไม่สำเร็จ: ${e.message}")
+                return@launch
+            }
+
+            // สร้างโครงสร้างโฟลเดอร์บนคลาวด์ก่อน (ถ้ามีอยู่แล้วจะข้ามได้อัตโนมัติ)
+            for ((idx, dirPair) in dirsToCreate.withIndex()) {
+                val (parentPath, dirName) = dirPair
+                _state.update {
+                    it.copy(transferProgress = TransferProgress("กำลังสร้างโฟลเดอร์ (${idx + 1}/${dirsToCreate.size}) $dirName...", 0L, -1L))
+                }
+                runCatching {
+                    withAutoReconnect { client -> client.createFolder(parentPath, dirName) }
+                }
+            }
+
+            if (filesToUpload.isEmpty()) {
                 _state.update { it.copy(transferProgress = null) }
-                onToast("อัปโหลดไม่สำเร็จ: ${e.message}")
+                onToast("สร้างโฟลเดอร์ $rootName แล้ว (ไม่มีไฟล์ข้างใน)")
+                loadDirectory(baseRemotePath)
+                return@launch
+            }
+
+            var successCount = 0
+            var failedCount = 0
+            var lastError: String? = null
+            val totalFiles = filesToUpload.size
+            for ((idx, item) in filesToUpload.withIndex()) {
+                val label = "กำลังอัปโหลดโฟลเดอร์ (${idx + 1}/$totalFiles) ${item.name}"
+                _state.update {
+                    it.copy(transferProgress = TransferProgress(label, 0L, item.size))
+                }
+                val res = runCatching {
+                    withAutoReconnect { client ->
+                        client.uploadUri(
+                            context = appContext,
+                            parentPath = item.remoteParentPath,
+                            sourceUri = item.uri,
+                            overrideName = item.name,
+                            overrideSize = item.size
+                        ) { done, total ->
+                            _state.update {
+                                it.copy(transferProgress = TransferProgress(label, done, total))
+                            }
+                        }
+                    }
+                }
+                if (res.isSuccess) {
+                    successCount++
+                } else {
+                    failedCount++
+                    lastError = res.exceptionOrNull()?.message
+                }
+            }
+
+            _state.update { it.copy(transferProgress = null) }
+            val msg = if (failedCount == 0) {
+                "อัปโหลดโฟลเดอร์ $rootName สำเร็จ ($successCount ไฟล์)"
+            } else {
+                "อัปโหลดโฟลเดอร์ $rootName สำเร็จ $successCount/$totalFiles ไฟล์ (ล้มเหลว $failedCount: ${lastError ?: "ผิดพลาด"})"
+            }
+            onToast(msg)
+            loadDirectory(baseRemotePath)
+        }
+    }
+
+    private fun queryUriDisplayName(uri: Uri): String {
+        runCatching {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) {
+                    c.getString(0)?.takeIf { it.isNotBlank() }?.let { return it }
+                }
             }
         }
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "ไฟล์"
     }
 
     fun createFolder(folderName: String, onToast: (String) -> Unit) {
@@ -819,17 +1091,27 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteItem(item: CloudItem, onToast: (String) -> Unit) {
-        if (!_state.value.isConnected) return
+        deleteItems(listOf(item), onToast)
+    }
+
+    fun deleteItems(items: List<CloudItem>, onToast: (String) -> Unit) {
+        if (!_state.value.isConnected || items.isEmpty()) return
         val targetFolder = _state.value.currentPath
         viewModelScope.launch {
-            runCatching { withAutoReconnect { client -> client.deleteItem(item.path) } }
-                .onSuccess {
-                    onToast("ลบ ${item.name} แล้ว")
-                    loadDirectory(targetFolder)
-                }
-                .onFailure { e ->
-                    onToast("ลบไม่สำเร็จ: ${e.message}")
-                }
+            var ok = 0
+            var fail = 0
+            var lastErr: String? = null
+            for (item in items) {
+                val res = runCatching { withAutoReconnect { client -> client.deleteItem(item.path) } }
+                if (res.isSuccess) ok++ else { fail++; lastErr = res.exceptionOrNull()?.message }
+            }
+            val msg = when {
+                items.size == 1 && ok == 1 -> "ลบ ${items.first().name} แล้ว"
+                fail == 0 -> "ลบแล้ว $ok รายการ"
+                else -> "ลบสำเร็จ $ok/${items.size} รายการ (ล้มเหลว $fail: ${lastErr ?: "ผิดพลาด"})"
+            }
+            onToast(msg)
+            loadDirectory(targetFolder)
         }
     }
 
@@ -854,6 +1136,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         autoReconnectLoopJob?.cancel()
         loadDirJob?.cancel()
         previewJob?.cancel()
+        savedStore.setAutoConnectServer(null)
         val bridge = activeTunnelBridge
         val spec = activeConnectionSpec
         CloudSessionPool.disconnectUiSession(

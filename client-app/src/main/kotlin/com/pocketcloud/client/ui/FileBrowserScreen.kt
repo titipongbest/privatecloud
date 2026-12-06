@@ -1,9 +1,12 @@
 package com.pocketcloud.client.ui
 
 import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,11 +31,15 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.DriveFolderUpload
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
@@ -40,8 +47,10 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.WifiOff
@@ -95,7 +104,7 @@ data class TransferProgress(
     val totalBytes: Long
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun FileBrowserScreen(
     serverInfo: ServerInfo,
@@ -116,10 +125,13 @@ fun FileBrowserScreen(
     onRetryLoadDirectory: () -> Unit,
     onItemClick: (CloudItem) -> Unit,
     onDownloadItem: (CloudItem) -> Unit,
+    onDownloadItems: (List<CloudItem>) -> Unit = { list -> list.forEach(onDownloadItem) },
     onOpenWithItem: (CloudItem) -> Unit,
     onRenameItem: (CloudItem, String) -> Unit,
     onDeleteItem: (CloudItem) -> Unit,
+    onDeleteItems: (List<CloudItem>) -> Unit = { list -> list.forEach(onDeleteItem) },
     onUploadClick: () -> Unit,
+    onUploadFolderClick: () -> Unit = {},
     onCreateFolder: (String) -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -130,7 +142,9 @@ fun FileBrowserScreen(
     var newFolderName by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<CloudItem?>(null) }
     var renameInput by remember { mutableStateOf("") }
-    var confirmDeleteItem by remember { mutableStateOf<CloudItem?>(null) }
+    var confirmDeleteItems by remember { mutableStateOf<List<CloudItem>?>(null) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val thumbnails = remember { mutableStateMapOf<String, Bitmap>() }
     val failedInEpoch = remember { mutableStateMapOf<String, Int>() }
@@ -141,6 +155,16 @@ fun FileBrowserScreen(
     LaunchedEffect(currentPath) {
         searchQuery = ""
         showSearch = false
+        selectionMode = false
+        selectedPaths = emptySet()
+    }
+
+    LaunchedEffect(items) {
+        if (selectedPaths.isNotEmpty()) {
+            val valid = items.map { it.path }.toSet()
+            selectedPaths = selectedPaths.intersect(valid)
+            if (selectedPaths.isEmpty()) selectionMode = false
+        }
     }
 
     LaunchedEffect(thumbnailEpoch) {
@@ -152,61 +176,133 @@ fun FileBrowserScreen(
         else items.filter { it.name.contains(searchQuery, ignoreCase = true) }
     }
 
+    val selectedItemsList = remember(items, selectedPaths) {
+        items.filter { it.path in selectedPaths }
+    }
+
+    BackHandler(enabled = selectionMode) {
+        selectionMode = false
+        selectedPaths = emptySet()
+    }
+
     Scaffold(
         topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    if (currentPath.isNotBlank()) {
-                        IconButton(onClick = onNavigateUp) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "ย้อนกลับ")
+            if (selectionMode) {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(onClick = { selectionMode = false; selectedPaths = emptySet() }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "ยกเลิกการเลือก")
                         }
-                    }
-                },
-                title = {
-                    Column {
+                    },
+                    title = {
                         Text(
-                            text = serverInfo.rootFolderName.ifBlank { serverInfo.deviceName },
+                            text = "เลือก ${selectedPaths.size} รายการ",
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            maxLines = 1
                         )
-                        val modeLabel = if (connectionMode.isNotBlank()) " • $connectionMode" else ""
-                        Text(
-                            text = "${serverInfo.deviceName}$modeLabel",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = {
-                            if (showSearch) {
-                                showSearch = false
-                                searchQuery = ""
-                            } else {
-                                showSearch = true
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = {
+                                val allPaths = filteredItems.map { it.path }.toSet()
+                                selectedPaths = if (selectedPaths.size >= allPaths.size && allPaths.isNotEmpty()) {
+                                    emptySet()
+                                } else {
+                                    allPaths
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Rounded.SelectAll, contentDescription = "เลือกทั้งหมด")
+                        }
+                        IconButton(
+                            enabled = selectedItemsList.isNotEmpty(),
+                            onClick = {
+                                val targets = selectedItemsList
+                                selectionMode = false
+                                selectedPaths = emptySet()
+                                onDownloadItems(targets)
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = "ดาวน์โหลดที่เลือก")
+                        }
+                        if (serverInfo.allowWrite) {
+                            IconButton(
+                                enabled = selectedItemsList.isNotEmpty(),
+                                onClick = { confirmDeleteItems = selectedItemsList }
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Delete,
+                                    contentDescription = "ลบที่เลือก",
+                                    tint = if (selectedItemsList.isNotEmpty()) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
-                    ) {
-                        Icon(Icons.Rounded.Search, contentDescription = "ค้นหา")
-                    }
-                    IconButton(onClick = onRefresh) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "รีเฟรช")
-                    }
-                    IconButton(onClick = onDisconnect) {
-                        Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = "ตัดการเชื่อมต่อ")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer
+                    )
                 )
-            )
+            } else {
+                TopAppBar(
+                    navigationIcon = {
+                        if (currentPath.isNotBlank()) {
+                            IconButton(onClick = onNavigateUp) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "ย้อนกลับ")
+                            }
+                        }
+                    },
+                    title = {
+                        Column {
+                            Text(
+                                text = serverInfo.rootFolderName.ifBlank { serverInfo.deviceName },
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val modeLabel = if (connectionMode.isNotBlank()) " • $connectionMode" else ""
+                            Text(
+                                text = "${serverInfo.deviceName}$modeLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    },
+                    actions = {
+                        if (filteredItems.isNotEmpty()) {
+                            IconButton(onClick = { selectionMode = true }) {
+                                Icon(Icons.Rounded.Checklist, contentDescription = "เลือกหลายรายการ")
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                if (showSearch) {
+                                    showSearch = false
+                                    searchQuery = ""
+                                } else {
+                                    showSearch = true
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Search, contentDescription = "ค้นหา")
+                        }
+                        IconButton(onClick = onRefresh) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "รีเฟรช")
+                        }
+                        IconButton(onClick = onDisconnect) {
+                            Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = "ตัดการเชื่อมต่อ")
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    )
+                )
+            }
         },
         floatingActionButton = {
-            if (serverInfo.allowWrite) {
+            if (serverInfo.allowWrite && !selectionMode) {
                 Box {
                     FloatingActionButton(
                         onClick = { showAddMenu = true },
@@ -220,11 +316,19 @@ fun FileBrowserScreen(
                         onDismissRequest = { showAddMenu = false }
                     ) {
                         DropdownMenuItem(
-                            text = { Text("อัปโหลดไฟล์ขึ้นคลาวด์") },
+                            text = { Text("อัปโหลดไฟล์ (เลือกได้หลายไฟล์)") },
                             leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
                             onClick = {
                                 showAddMenu = false
                                 onUploadClick()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("อัปโหลดทั้งโฟลเดอร์") },
+                            leadingIcon = { Icon(Icons.Rounded.DriveFolderUpload, contentDescription = null) },
+                            onClick = {
+                                showAddMenu = false
+                                onUploadFolderClick()
                             }
                         )
                         DropdownMenuItem(
@@ -433,6 +537,7 @@ fun FileBrowserScreen(
                                     }
                                 }
 
+                                val isSelected = item.path in selectedPaths
                                 CloudFileRow(
                                     item = item,
                                     thumbnail = thumbnails[cacheKey],
@@ -440,14 +545,27 @@ fun FileBrowserScreen(
                                         dateFormatter.format(Instant.ofEpochMilli(item.lastModified))
                                     } else "",
                                     allowWrite = serverInfo.allowWrite,
-                                    onClick = { onItemClick(item) },
+                                    selectionMode = selectionMode,
+                                    isSelected = isSelected,
+                                    onClick = {
+                                        if (selectionMode) {
+                                            selectedPaths = if (isSelected) selectedPaths - item.path else selectedPaths + item.path
+                                            if (selectedPaths.isEmpty()) selectionMode = false
+                                        } else {
+                                            onItemClick(item)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        selectionMode = true
+                                        selectedPaths = selectedPaths + item.path
+                                    },
                                     onDownload = { onDownloadItem(item) },
                                     onOpenWith = { onOpenWithItem(item) },
                                     onRename = {
                                         renameTarget = item
                                         renameInput = item.name
                                     },
-                                    onDelete = { confirmDeleteItem = item }
+                                    onDelete = { confirmDeleteItems = listOf(item) }
                                 )
                             }
                             item { Spacer(Modifier.height(84.dp)) }
@@ -528,23 +646,30 @@ fun FileBrowserScreen(
         )
     }
 
-    confirmDeleteItem?.let { target ->
+    confirmDeleteItems?.let { targets ->
+        val prompt = if (targets.size == 1) {
+            "ต้องการลบ \"${targets.first().name}\" ออกจากเครื่อง Server ใช่หรือไม่?"
+        } else {
+            "ต้องการลบ ${targets.size} รายการที่เลือกออกจากเครื่อง Server ใช่หรือไม่?"
+        }
         AlertDialog(
-            onDismissRequest = { confirmDeleteItem = null },
+            onDismissRequest = { confirmDeleteItems = null },
             title = { Text("ยืนยันการลบ") },
-            text = { Text("ต้องการลบ \"${target.name}\" ออกจากเครื่อง Server ใช่หรือไม่?") },
+            text = { Text(prompt) },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        confirmDeleteItem = null
-                        onDeleteItem(target)
+                        confirmDeleteItems = null
+                        selectionMode = false
+                        selectedPaths = emptySet()
+                        if (targets.size == 1) onDeleteItem(targets.first()) else onDeleteItems(targets)
                     }
                 ) {
                     Text("ลบ", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmDeleteItem = null }) {
+                TextButton(onClick = { confirmDeleteItems = null }) {
                     Text("ยกเลิก")
                 }
             }
@@ -591,13 +716,17 @@ private fun BreadcrumbBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CloudFileRow(
     item: CloudItem,
     thumbnail: Bitmap?,
     formattedDate: String,
     allowWrite: Boolean,
+    selectionMode: Boolean,
+    isSelected: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     onDownload: () -> Unit,
     onOpenWith: () -> Unit,
     onRename: () -> Unit,
@@ -611,10 +740,23 @@ private fun CloudFileRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface)
-            .clickable(onClick = onClick)
+            .background(
+                if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                else MaterialTheme.colorScheme.surface
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
+        if (selectionMode) {
+            Icon(
+                imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = if (isSelected) "เลือกแล้ว" else "ยังไม่เลือก",
+                tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(24.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+        }
+
         Box(
             modifier = Modifier
                 .size(46.dp)
@@ -676,13 +818,13 @@ private fun CloudFileRow(
             )
         }
 
-        Box {
-            IconButton(onClick = { menuExpanded = true }) {
-                Icon(Icons.Rounded.MoreVert, contentDescription = "ตัวเลือก")
-            }
-            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                if (!item.isDirectory) {
-                    if (isStreamable) {
+        if (!selectionMode) {
+            Box {
+                IconButton(onClick = { menuExpanded = true }) {
+                    Icon(Icons.Rounded.MoreVert, contentDescription = "ตัวเลือก")
+                }
+                DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    if (!item.isDirectory && isStreamable) {
                         DropdownMenuItem(
                             text = { Text("เล่นสตรีมทันที") },
                             leadingIcon = { Icon(Icons.Rounded.PlayCircle, contentDescription = null) },
@@ -693,45 +835,47 @@ private fun CloudFileRow(
                         )
                     }
                     DropdownMenuItem(
-                        text = { Text("ดาวน์โหลดลงเครื่อง") },
+                        text = { Text(if (item.isDirectory) "ดาวน์โหลดทั้งโฟลเดอร์" else "ดาวน์โหลดลงเครื่อง") },
                         leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
                         onClick = {
                             menuExpanded = false
                             onDownload()
                         }
                     )
-                    DropdownMenuItem(
-                        text = { Text("เปิดด้วยแอปอื่น") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onOpenWith()
-                        }
-                    )
-                }
-                if (allowWrite) {
-                    DropdownMenuItem(
-                        text = { Text("เปลี่ยนชื่อ") },
-                        leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onRename()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("ลบ", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Rounded.Delete,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        }
-                    )
+                    if (!item.isDirectory) {
+                        DropdownMenuItem(
+                            text = { Text("เปิดด้วยแอปอื่น") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenWith()
+                            }
+                        )
+                    }
+                    if (allowWrite) {
+                        DropdownMenuItem(
+                            text = { Text("เปลี่ยนชื่อ") },
+                            leadingIcon = { Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onRename()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("ลบ", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Delete,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            }
+                        )
+                    }
                 }
             }
         }

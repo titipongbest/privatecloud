@@ -41,14 +41,24 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: ClientViewModel by viewModels()
     private var showQrDialogState by mutableStateOf(false)
-    private var pendingLegacyDownloadItem: CloudItem? = null
+    private var pendingLegacyDownloadItems: List<CloudItem>? = null
 
     private val uploadPickerLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            viewModel.uploadPickedUri(uri) { msg ->
-                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.uploadPickedUris(uris) { msg ->
+                Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private val uploadFolderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.uploadPickedFolderTree(treeUri) { msg ->
+                Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -90,10 +100,10 @@ class MainActivity : ComponentActivity() {
     private val legacyWriteStorageLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        val pending = pendingLegacyDownloadItem
-        pendingLegacyDownloadItem = null
-        if (granted && pending != null) {
-            viewModel.downloadItemToPublic(pending) { msg ->
+        val pending = pendingLegacyDownloadItems
+        pendingLegacyDownloadItems = null
+        if (granted && !pending.isNullOrEmpty()) {
+            viewModel.downloadItemsToPublic(pending) { msg ->
                 Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
             }
         } else if (!granted) {
@@ -104,8 +114,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        intent?.data?.toString()?.let { deepLink ->
+        val deepLink = intent?.data?.toString()
+        if (!deepLink.isNullOrBlank()) {
             viewModel.handleIncomingLink(deepLink, isInitialIntent = true)
+        } else {
+            viewModel.tryAutoConnectIfRemembered()
         }
 
         setContent {
@@ -118,7 +131,7 @@ class MainActivity : ComponentActivity() {
                 var requestedAutoScan by rememberSaveable { mutableStateOf(false) }
 
                 LaunchedEffect(Unit) {
-                    if (!requestedAutoScan && !state.isConnected) {
+                    if (!requestedAutoScan && !state.isConnected && !state.isConnecting) {
                         requestedAutoScan = true
                         viewModel.rescanNetwork()
                     }
@@ -219,7 +232,8 @@ class MainActivity : ComponentActivity() {
                                     openItemWithExternalApp(item)
                                 }
                             },
-                            onDownloadItem = { item -> startDownloadWithPermissionCheck(item) },
+                            onDownloadItem = { item -> startDownloadItemsWithPermissionCheck(listOf(item)) },
+                            onDownloadItems = { list -> startDownloadItemsWithPermissionCheck(list) },
                             onOpenWithItem = { item -> openItemWithExternalApp(item) },
                             onRenameItem = { item, newName ->
                                 viewModel.renameItem(item, newName) { msg ->
@@ -231,7 +245,13 @@ class MainActivity : ComponentActivity() {
                                     Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
                                 }
                             },
+                            onDeleteItems = { list ->
+                                viewModel.deleteItems(list) { msg ->
+                                    Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
                             onUploadClick = { uploadPickerLauncher.launch(arrayOf("*/*")) },
+                            onUploadFolderClick = { uploadFolderPickerLauncher.launch(null) },
                             onCreateFolder = { folderName ->
                                 viewModel.createFolder(folderName) { msg ->
                                     Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
@@ -253,7 +273,7 @@ class MainActivity : ComponentActivity() {
                                 onDismiss = { viewModel.closePreview() },
                                 onDownload = {
                                     viewModel.closePreview()
-                                    startDownloadWithPermissionCheck(currentPreview)
+                                    startDownloadItemsWithPermissionCheck(listOf(currentPreview))
                                 },
                                 onOpenWith = {
                                     viewModel.closePreview()
@@ -276,7 +296,7 @@ class MainActivity : ComponentActivity() {
                                 onDismiss = { viewModel.closeMediaStream() },
                                 onDownload = {
                                     viewModel.closeMediaStream()
-                                    startDownloadWithPermissionCheck(activeStreamItem)
+                                    startDownloadItemsWithPermissionCheck(listOf(activeStreamItem))
                                 },
                                 onOpenWith = {
                                     viewModel.closeMediaStream()
@@ -307,19 +327,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startDownloadWithPermissionCheck(item: CloudItem) {
+    private fun startDownloadItemsWithPermissionCheck(items: List<CloudItem>) {
+        if (items.isEmpty()) return
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.WRITE_EXTERNAL_STORAGE
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                pendingLegacyDownloadItem = item
+                pendingLegacyDownloadItems = items
                 legacyWriteStorageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 return
             }
         }
-        viewModel.downloadItemToPublic(item) { msg ->
+        viewModel.downloadItemsToPublic(items) { msg ->
             Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
         }
     }
