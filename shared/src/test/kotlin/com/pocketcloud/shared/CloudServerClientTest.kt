@@ -601,4 +601,136 @@ class CloudServerClientTest {
             assertEquals(false, found.hasMore)
         }
     }
+
+    @Test
+    fun `direct HTTPS with SHA-256 certificate pinning succeeds and rejects MITM wrong pin`() {
+        val identity = TlsCertManager.generateIdentity("SecureHost")
+        assertEquals(64, identity.sha256Fingerprint.length)
+
+        val storage = LocalDiskCloudStorage(tempRoot)
+        val handler = CloudRequestHandler(
+            storageProvider = { storage },
+            configProvider = {
+                CloudServerConfig(
+                    deviceName = "SecureHost",
+                    accessPin = pin,
+                    allowWrite = true,
+                    tlsCertSha256 = identity.sha256Fingerprint
+                )
+            }
+        )
+        val tlsServer = EmbeddedHttpServer(
+            port = 0,
+            handler = handler,
+            sslContext = TlsCertManager.createServerSslContext(identity)
+        )
+        tlsServer.start()
+        try {
+            val httpsBase = "https://127.0.0.1:${tlsServer.actualPort}"
+
+            // 1. Pinned client with exact SHA-256 fingerprint -> 200 OK
+            val pinnedTls = TlsCertManager.createClientTlsConfig(
+                expectedSha256 = identity.sha256Fingerprint,
+                allowTofuForPrivateHost = false
+            )
+            val pinnedClient = OkHttpClient.Builder()
+                .sslSocketFactory(pinnedTls.sslSocketFactory, pinnedTls.trustManager)
+                .hostnameVerifier(pinnedTls.hostnameVerifier)
+                .build()
+
+            pinnedClient.newCall(
+                Request.Builder()
+                    .url("$httpsBase/api/info")
+                    .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals("nosniff", resp.header("X-Content-Type-Options"))
+                assertNull(resp.header("Access-Control-Allow-Origin"))
+                val info = CloudProtocol.json.decodeFromString<ServerInfo>(resp.body!!.string())
+                assertEquals("SecureHost", info.deviceName)
+                assertEquals(identity.sha256Fingerprint, info.tlsCertSha256)
+            }
+
+            // 2. Client with WRONG SHA-256 fingerprint (simulated MITM cert swap) -> MUST FAIL!
+            val wrongFp = "0".repeat(64)
+            val mitmTls = TlsCertManager.createClientTlsConfig(
+                expectedSha256 = wrongFp,
+                allowTofuForPrivateHost = false
+            )
+            val mitmClient = OkHttpClient.Builder()
+                .sslSocketFactory(mitmTls.sslSocketFactory, mitmTls.trustManager)
+                .hostnameVerifier(mitmTls.hostnameVerifier)
+                .build()
+
+            assertFailsWith<javax.net.ssl.SSLException> {
+                mitmClient.newCall(
+                    Request.Builder().url("$httpsBase/api/ping").build()
+                ).execute().use { }
+            }
+
+            // 3. Connection link preserves TLS fingerprint
+            val link = CloudProtocol.buildConnectionLink(
+                url = httpsBase,
+                pin = pin,
+                name = "SecureHost",
+                cloudId = "A1B2C3",
+                tlsCertSha256 = identity.sha256Fingerprint
+            )
+            val parsed = CloudProtocol.parseConnectionLink(link)
+            assertNotNull(parsed)
+            assertEquals(identity.sha256Fingerprint, parsed.tlsCertSha256)
+        } finally {
+            tlsServer.stop()
+        }
+    }
+
+    @Test
+    fun `brute-force PIN protection triggers HTTP 429 lockout after 5 wrong attempts`() {
+        val baseUrl = "http://127.0.0.1:${server.actualPort}"
+        repeat(5) {
+            client.newCall(
+                Request.Builder()
+                    .url("$baseUrl/api/info")
+                    .addHeader(CloudProtocol.HEADER_TOKEN, "wrong-$it")
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(401, resp.code)
+            }
+        }
+        // 6th attempt from same IP must be locked out with HTTP 429!
+        client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/info")
+                .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                .build()
+        ).execute().use { resp ->
+            assertEquals(429, resp.code)
+        }
+    }
+
+    @Test
+    fun `ECDH P-256 PFS session keys match across peers and AES-GCM AAD prevents topic reflection`() {
+        val authKey = CloudCrypto.deriveKey("K7M9P2", "84920173")
+        val clientKp = CloudCrypto.generateEcdhKeyPair()
+        val serverKp = CloudCrypto.generateEcdhKeyPair()
+        val session1 = "sess-001"
+        val session2 = "sess-002"
+
+        val clientKey1 = CloudCrypto.deriveEcdhSessionKey(clientKp.private, serverKp.public.encoded, authKey, session1)
+        val serverKey1 = CloudCrypto.deriveEcdhSessionKey(serverKp.private, clientKp.public.encoded, authKey, session1)
+        assertContentEquals(clientKey1.encoded, serverKey1.encoded)
+
+        // Different sessionId -> different Forward-Secret key
+        val clientKey2 = CloudCrypto.deriveEcdhSessionKey(clientKp.private, serverKp.public.encoded, authKey, session2)
+        assertTrue(!clientKey1.encoded.contentEquals(clientKey2.encoded))
+
+        // AES-GCM AAD mismatch must fail decryption
+        val msg = "PocketCloud PFS Secret".toByteArray()
+        val ct = CloudCrypto.encryptAesGcm(clientKey1, msg, "pc/v1/s/sess-001/c2s".toByteArray())
+        assertContentEquals(msg, CloudCrypto.decryptAesGcm(serverKey1, ct, "pc/v1/s/sess-001/c2s".toByteArray()))
+        assertFailsWith<Exception> {
+            CloudCrypto.decryptAesGcm(serverKey1, ct, "pc/v1/s/sess-001/s2c".toByteArray())
+        }
+    }
 }

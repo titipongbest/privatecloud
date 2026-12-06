@@ -122,19 +122,31 @@ class ServerEmulatorInstrumentedTest {
             }
         )
 
-        val server = EmbeddedHttpServer(port = 0, handler = handler)
+        val tlsIdentity = com.pocketcloud.shared.TlsCertManager.generateIdentity("EmuServer")
+        val server = EmbeddedHttpServer(
+            port = 0,
+            handler = handler,
+            sslContext = com.pocketcloud.shared.TlsCertManager.createServerSslContext(tlsIdentity)
+        )
         val beacon = LanDiscoveryBeacon(context) {}
         val code = CloudCrypto.generateCloudCode()
 
         try {
             server.start()
-            beacon.start("EmuServer", server.actualPort, code)
+            beacon.start("EmuServer", server.actualPort, code, tlsIdentity.sha256Fingerprint)
             Thread.sleep(300)
 
-            // 1. Verify HTTP /api/ping on Android loopback
-            val okHttp = OkHttpClient()
+            // 1. Verify pinned HTTPS /api/ping on Android loopback (cleartext is disabled in Manifest)
+            val tlsConfig = com.pocketcloud.shared.TlsCertManager.createClientTlsConfig(
+                expectedSha256 = tlsIdentity.sha256Fingerprint,
+                allowTofuForPrivateHost = false
+            )
+            val okHttp = OkHttpClient.Builder()
+                .sslSocketFactory(tlsConfig.sslSocketFactory, tlsConfig.trustManager)
+                .hostnameVerifier(tlsConfig.hostnameVerifier)
+                .build()
             okHttp.newCall(
-                Request.Builder().url("http://127.0.0.1:${server.actualPort}/api/ping").get().build()
+                Request.Builder().url("https://127.0.0.1:${server.actualPort}/api/ping").get().build()
             ).execute().use { resp ->
                 assertEquals(200, resp.code)
                 val ping = CloudProtocol.json.decodeFromString<PingResponse>(resp.body!!.string())
@@ -142,7 +154,7 @@ class ServerEmulatorInstrumentedTest {
                 assertEquals("EmuServer", ping.deviceName)
             }
 
-            // 2. Verify UDP LAN Discovery Beacon responds on Android socket!
+            // 2. Verify UDP LAN Discovery Beacon responds on Android socket with TLS metadata!
             DatagramSocket().use { probe ->
                 probe.soTimeout = 3000
                 val probeBytes = CloudProtocol.DISCOVERY_PROBE_TEXT.toByteArray(Charsets.UTF_8)
@@ -163,6 +175,8 @@ class ServerEmulatorInstrumentedTest {
                 assertEquals("PocketCloud", decoded.app)
                 assertEquals(server.actualPort, decoded.port)
                 assertEquals(code, decoded.cloudId)
+                assertTrue(decoded.tls)
+                assertEquals(tlsIdentity.sha256Fingerprint, decoded.tlsCertSha256)
             }
         } finally {
             beacon.stop()

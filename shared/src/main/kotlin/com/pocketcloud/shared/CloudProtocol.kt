@@ -82,10 +82,19 @@ object CloudProtocol {
         return result
     }
 
-    fun buildConnectionLink(url: String, pin: String, name: String, cloudId: String = ""): String {
+    fun buildConnectionLink(
+        url: String,
+        pin: String,
+        name: String,
+        cloudId: String = "",
+        tlsCertSha256: String = ""
+    ): String {
         val cleanUrl = url.trim().trimEnd('/')
-        val base = "pocketcloud://connect?url=${urlEncode(cleanUrl)}&pin=${urlEncode(pin)}&name=${urlEncode(name)}"
-        return if (cloudId.isNotBlank()) "$base&cid=${urlEncode(cloudId.trim())}" else base
+        val sb = StringBuilder("pocketcloud://connect?url=${urlEncode(cleanUrl)}&pin=${urlEncode(pin)}&name=${urlEncode(name)}")
+        if (cloudId.isNotBlank()) sb.append("&cid=").append(urlEncode(cloudId.trim()))
+        val fp = TlsCertManager.normalizeFingerprint(tlsCertSha256)
+        if (fp.isNotBlank()) sb.append("&fp=").append(urlEncode(fp))
+        return sb.toString()
     }
 
     fun parseConnectionLink(raw: String): ConnectionPayload? = runCatching {
@@ -97,12 +106,14 @@ object CloudProtocol {
             val pin = params["pin"]?.trim().orEmpty()
             val name = params["name"]?.trim().orEmpty().ifBlank { "PocketCloud" }
             val cloudId = params["cid"]?.trim().orEmpty()
+            val fp = TlsCertManager.normalizeFingerprint(params["fp"])
             if (url.isBlank() && cloudId.isBlank()) return@runCatching null
             return@runCatching ConnectionPayload(
                 url = url,
                 pin = pin,
                 name = name,
-                cloudId = cloudId
+                cloudId = cloudId,
+                tlsCertSha256 = fp
             )
         }
         if (trimmed.startsWith("{")) {

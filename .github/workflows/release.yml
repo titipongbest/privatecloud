@@ -143,19 +143,25 @@ jobs:
           cat <<EOF > release_notes.md
           ## PocketCloud ${TAG}
 
-          ### มีอะไรใหม่ใน ${TAG}
-          - **รองรับการเปลี่ยนชื่อไฟล์และโฟลเดอร์ (Rename) ครบทั้งในแอป Files ของระบบ (SAF) และในแอป PocketCloud Client**
-            - ฝั่ง Server เพิ่ม API `/api/rename` ใช้ `DocumentsContract.renameDocument` พร้อมอัปเดต SAF Cache อัตโนมัติ
-            - ฝั่ง Client เพิ่ม `renameDocument()` + `FLAG_SUPPORTS_RENAME` ใน `PocketCloudDocumentsProvider` และเมนู **เปลี่ยนชื่อ** ในแอป
-          - **เปิดไฟล์คลาวด์จากแอป Files (ไฟล์ของระบบ) และ File Picker ของทุกแอปบน Android ได้ครบทุกอย่าง**: ดูรายการไฟล์, รูปปก, สตรีมอ่าน HTTP Range, คัดลอก/บันทึกไฟล์เข้าคลาวด์, สร้างโฟลเดอร์, เปลี่ยนชื่อ และลบไฟล์
-          - **รวมฟีเจอร์ก่อนหน้าครบถ้วน**: สตรีมวิดีโอ/เสียงทันที (Media3 ExoPlayer), ตัวดูรูปเต็มจอซูมได้, O(1) SAF Thumbnail Cache และ Auto-Reconnect + Retry
+          ### มีอะไรใหม่ใน ${TAG} (อัปเกรดความปลอดภัยระดับจัดเต็ม)
+          - **เข้ารหัส Direct Wi-Fi/LAN ด้วย HTTPS (TLS 1.3/1.2) + SHA-256 Certificate Pinning**:
+            - แอป Server สร้างใบรับรอง ECDSA P-256 ประจำเครื่องอัตโนมัติ (เก็บรักษาใน **Android Keystore**) ปิดการส่งข้อมูลแบบ HTTP เปลือยบน LAN ทั้งหมด
+            - ฝังลายนิ้วมือใบรับรอง SHA-256 (`fp`) ลงใน QR Code, ลิงก์เชื่อมต่อ และ Cloud Handshake พร้อม **Certificate Pinning / TOFU** ป้องกันการดักฟังและโจมตีแบบ MITM
+          - **อัปเกรดการเข้ารหัส Cloud ID E2EE เป็นระดับ Forward Secrecy (PFS)**:
+            - เพิ่มรอบการคำนวณคีย์ **PBKDF2-HMAC-SHA256 เป็น 120,000 รอบ** (`pocketcloud-e2ee-v2`)
+            - ใช้ **Ephemeral ECDH P-256 + HKDF-SHA256** สร้างคีย์ลับเฉพาะแต่ละเซสชัน (**Perfect Forward Secrecy**) และผูก Topic ด้วย **AES-256-GCM AAD** ป้องกันการสะท้อน/ย้อนส่งแพ็กเก็ต
+          - **ป้องกันการเดารหัส PIN (Brute-Force Protection)**:
+            - ล็อก IP ชั่วคราว (HTTP `429`) เมื่อใส่ PIN ผิดครบ 5 ครั้ง, จำกัดอัตราคำขอ Cloud Signaling, เปรียบเทียบรหัสแบบ Constant-Time และสุ่มรหัส PIN เริ่มต้น 8 หลักด้วย `SecureRandom`
+          - **เข้ารหัสข้อมูลที่บันทึกในเครื่อง & ปิดช่องโหว่ระบบ**:
+            - เข้ารหัส PIN / Private Key / รายการเซิร์ฟเวอร์ที่บันทึกด้วย **Android Keystore (AES-256-GCM)**, ปิด `android:allowBackup`, ปิด `usesCleartextTraffic` และลบ Header `CORS *`
+          - **รวมฟีเจอร์ก่อนหน้าครบถ้วน**: แอป Files ของระบบ (SAF อ่าน/เขียน/สร้างโฟลเดอร์/เปลี่ยนชื่อ/ลบ), สตรีมวิดีโอ/เสียงทันที (Media3 ExoPlayer), ตัวดูรูปเต็มจอซูมได้, O(1) SAF Thumbnail Cache และ Auto-Reconnect
 
           ### ไฟล์ดาวน์โหลด
           - **PocketCloud-Server-${TAG}.apk** — ติดตั้งบนมือถือเครื่องที่ต้องการแชร์ไฟล์เป็นคลาวด์ (Android 8.0+)
           - **PocketCloud-Client-${TAG}.apk** — ติดตั้งบนมือถืออีกเครื่องเพื่อเปิดดูไฟล์/รูป/สตรีมวิดีโอ และเชื่อมเข้าแอป Files ของระบบ (Android 8.0+)
-          - **PocketCloud-Client-Windows.exe** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว ไม่ต้องลง Python)
+          - **PocketCloud-Client-Windows.exe** — โปรแกรม Client สำหรับ Windows Desktop (รองรับ TLS Pinning + ECDH PFS ครบถ้วน)
 
-          > แนะนำ: **อัปเดตทั้งแอป Server และ Client เป็น ${TAG} พร้อมกัน** เพื่อให้ฟีเจอร์เปลี่ยนชื่อ (`/api/rename`) ทำงานได้ทั้งในแอปและใน Files ของระบบครับ
+          > **สำคัญ**: เวอร์ชัน ${TAG} อัปเกรดโปรโตคอลความปลอดภัยเป็น **TLS + E2EE v2 (ECDH PFS)** กรุณา**อัปเดตทั้ง Server, Android Client และ Windows Client เป็น ${TAG} พร้อมกัน** ครับ
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

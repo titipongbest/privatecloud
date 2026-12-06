@@ -126,13 +126,14 @@ fun ServerScreen(
         }
     }
 
-    val connectionLink = remember(primaryConnectUrl, state.accessPin, state.deviceName, state.cloudCode) {
+    val connectionLink = remember(primaryConnectUrl, state.accessPin, state.deviceName, state.cloudCode, state.tlsCertSha256) {
         if (primaryConnectUrl.isNotBlank() || state.cloudCode.isNotBlank()) {
             CloudProtocol.buildConnectionLink(
                 url = primaryConnectUrl,
                 pin = state.accessPin,
                 name = state.deviceName,
-                cloudId = state.cloudCode
+                cloudId = state.cloudCode,
+                tlsCertSha256 = state.tlsCertSha256
             )
         } else ""
     }
@@ -223,8 +224,35 @@ fun ServerScreen(
                         }
                     }
 
-                    if (state.isRunning && state.diagnosticText.isNotBlank()) {
+                    if (state.tlsCertSha256.isNotBlank()) {
                         Spacer(Modifier.height(10.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.Black.copy(alpha = 0.22f))
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = Color(0xFFA7F3D0),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "เข้ารหัสเต็มรูปแบบ: HTTPS TLS + E2EE PFS • Pin: ${
+                                    com.pocketcloud.shared.TlsCertManager.formatShortFingerprint(state.tlsCertSha256)
+                                }",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+
+                    if (state.isRunning && state.diagnosticText.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier

@@ -47,16 +47,17 @@ import kotlin.coroutines.resume
 
 data class DiscoveredServer(
     val serviceName: String,
-    val address: String, // e.g. "http://192.168.1.42:8080" or "K7M-9P2"
+    val address: String, // e.g. "https://192.168.1.42:8080" or "K7M-9P2"
     val cloudId: String = "",
-    val source: String = "Wi-Fi"
+    val source: String = "Wi-Fi",
+    val tlsCertSha256: String = ""
 )
 
 /**
  * 4-Layer Discovery Engine for Android:
- * 1) Android NSD (mDNS) with serialized resolveMutex, TXT "ips"/"cid" fallback, and API 34+ callbacks
+ * 1) Android NSD (mDNS) with serialized resolveMutex, TXT "ips"/"cid"/"fp" fallback, and API 34+ callbacks
  * 2) Per-interface bound UDP Broadcast & Gateway Probe on port 45678
- * 3) Bound CIDR Subnet + Hotspot Gateway TCP/HTTP (/api/ping) Scanner
+ * 3) Bound CIDR Subnet + Hotspot Gateway TCP/HTTPS (/api/ping) Scanner
  * 4) Same-Router Cloud WAN Auto-Discovery (defeats AP Isolation & 2.4GHz/5GHz Band Isolation!)
  */
 class NsdDiscoveryManager(context: Context) {
@@ -71,12 +72,17 @@ class NsdDiscoveryManager(context: Context) {
     private val activeInfoCallbacks = CopyOnWriteArrayList<Any>()
     private val resolveMutex = Mutex()
 
-    private val pingClient = OkHttpClient.Builder()
-        .connectTimeout(1500, TimeUnit.MILLISECONDS)
-        .readTimeout(1500, TimeUnit.MILLISECONDS)
-        .proxySelector(LanNetworkRouter.directLanProxySelector)
-        .socketFactory(LanNetworkRouter.createSocketFactory(appContext))
-        .build()
+    private val pingClient: OkHttpClient = run {
+        val tls = com.pocketcloud.shared.TlsCertManager.createClientTlsConfig(allowTofuForPrivateHost = true)
+        OkHttpClient.Builder()
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(1500, TimeUnit.MILLISECONDS)
+            .proxySelector(LanNetworkRouter.directLanProxySelector)
+            .socketFactory(LanNetworkRouter.createSocketFactory(appContext))
+            .sslSocketFactory(tls.sslSocketFactory, tls.trustManager)
+            .hostnameVerifier(tls.hostnameVerifier)
+            .build()
+    }
 
     private val _servers = MutableStateFlow<List<DiscoveredServer>>(emptyList())
     val servers: StateFlow<List<DiscoveredServer>> = _servers.asStateFlow()
@@ -154,12 +160,33 @@ class NsdDiscoveryManager(context: Context) {
             if (existingIdx < 0) {
                 current + server
             } else {
-                // Prefer direct http:// LAN address over cloud:// if both found the same server!
                 val existing = current[existingIdx]
-                if (!existing.address.startsWith("http://") && server.address.startsWith("http://")) {
-                    current.toMutableList().apply { set(existingIdx, server) }
-                } else if (existing.cloudId.isBlank() && server.cloudId.isNotBlank()) {
-                    current.toMutableList().apply { set(existingIdx, existing.copy(cloudId = server.cloudId)) }
+                val newIsDirect = server.address.startsWith("https://", ignoreCase = true) ||
+                    server.address.startsWith("http://", ignoreCase = true)
+                val existingIsDirect = existing.address.startsWith("https://", ignoreCase = true) ||
+                    existing.address.startsWith("http://", ignoreCase = true)
+                if (!existingIsDirect && newIsDirect) {
+                    current.toMutableList().apply {
+                        set(
+                            existingIdx,
+                            server.copy(
+                                cloudId = server.cloudId.ifBlank { existing.cloudId },
+                                tlsCertSha256 = server.tlsCertSha256.ifBlank { existing.tlsCertSha256 }
+                            )
+                        )
+                    }
+                } else if (existing.cloudId.isBlank() && server.cloudId.isNotBlank() ||
+                    existing.tlsCertSha256.isBlank() && server.tlsCertSha256.isNotBlank()
+                ) {
+                    current.toMutableList().apply {
+                        set(
+                            existingIdx,
+                            existing.copy(
+                                cloudId = existing.cloudId.ifBlank { server.cloudId },
+                                tlsCertSha256 = existing.tlsCertSha256.ifBlank { server.tlsCertSha256 }
+                            )
+                        )
+                    }
                 } else {
                     current
                 }
@@ -292,6 +319,9 @@ class NsdDiscoveryManager(context: Context) {
             ?.filter { it.isNotBlank() }
             .orEmpty()
         val cid = info.attributes["cid"]?.let { String(it, StandardCharsets.UTF_8).trim() }.orEmpty()
+        val fp = info.attributes["fp"]?.let { String(it, StandardCharsets.UTF_8).trim() }.orEmpty()
+        val isTls = info.attributes["tls"]?.let { String(it, StandardCharsets.UTF_8).trim() } != "0"
+        val scheme = if (isTls) "https" else "http"
 
         val chosenIp = directIpv4 ?: txtIps.firstOrNull { candidate ->
             localIfaces.any { LanSubnetUtils.isSameSubnet(it.address, candidate, it.prefixLength) }
@@ -301,9 +331,10 @@ class NsdDiscoveryManager(context: Context) {
             addDiscovered(
                 DiscoveredServer(
                     serviceName = info.serviceName,
-                    address = "http://$chosenIp:$port",
+                    address = "$scheme://$chosenIp:$port",
                     cloudId = cid,
-                    source = "Wi-Fi (NSD)"
+                    source = if (isTls) "Wi-Fi HTTPS (NSD)" else "Wi-Fi (NSD)",
+                    tlsCertSha256 = fp
                 )
             )
         } else if (cid.isNotBlank()) {
@@ -312,7 +343,8 @@ class NsdDiscoveryManager(context: Context) {
                     serviceName = info.serviceName,
                     address = CloudCrypto.formatCloudCodeDisplay(cid),
                     cloudId = cid,
-                    source = "Cloud (NSD)"
+                    source = "Cloud (NSD)",
+                    tlsCertSha256 = fp
                 )
             )
         }
@@ -400,17 +432,19 @@ class NsdDiscoveryManager(context: Context) {
         }.getOrNull() ?: return
         if (beacon.app != "PocketCloud" || beacon.port <= 0) return
         val host = (pkt.address as? Inet4Address)?.hostAddress ?: return
+        val scheme = if (beacon.tls) "https" else "http"
         addDiscovered(
             DiscoveredServer(
                 serviceName = beacon.deviceName.ifBlank { "PocketCloud ($host)" },
-                address = "http://$host:${beacon.port}",
+                address = "$scheme://$host:${beacon.port}",
                 cloudId = beacon.cloudId,
-                source = source
+                source = if (beacon.tls) "Wi-Fi HTTPS (UDP)" else source,
+                tlsCertSha256 = beacon.tlsCertSha256
             )
         )
     }
 
-    // Layer 3: Bound CIDR Subnet + Hotspot Gateway TCP/HTTP (/api/ping) Scanner
+    // Layer 3: Bound CIDR Subnet + Hotspot Gateway TCP/HTTPS (/api/ping) Scanner
     private fun startSubnetPingScan(
         scanScope: CoroutineScope,
         initialInterfaces: List<ClientLanInterface>
@@ -539,25 +573,35 @@ class NsdDiscoveryManager(context: Context) {
     }
 
     private fun probeHttpPing(ip: String, port: Int) {
-        val req = Request.Builder()
-            .url("http://$ip:$port/api/ping")
-            .get()
-            .build()
-        runCatching {
-            pingClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return
-                val body = resp.body?.string() ?: return
-                val ping = CloudProtocol.json.decodeFromString<PingResponse>(body)
-                if (ping.ok && ping.app == "PocketCloud") {
-                    addDiscovered(
-                        DiscoveredServer(
-                            serviceName = ping.deviceName.ifBlank { "PocketCloud ($ip)" },
-                            address = "http://$ip:$port",
-                            source = if (ip == "127.0.0.1") "เครื่องเดียวกัน" else "Wi-Fi (LAN Scan)"
+        // Prefer encrypted HTTPS ping first; fall back to HTTP only for loopback test harnesses
+        val schemes = if (ip == "127.0.0.1") listOf("https", "http") else listOf("https")
+        for (scheme in schemes) {
+            val req = Request.Builder()
+                .url("$scheme://$ip:$port/api/ping")
+                .get()
+                .build()
+            val matched = runCatching {
+                pingClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val body = resp.body?.string() ?: return@use false
+                    val ping = CloudProtocol.json.decodeFromString<PingResponse>(body)
+                    if (ping.ok && ping.app == "PocketCloud") {
+                        val certFp = (resp.handshake?.peerCertificates?.firstOrNull() as? java.security.cert.X509Certificate)
+                            ?.let { com.pocketcloud.shared.TlsCertManager.sha256Hex(it) }
+                            .orEmpty()
+                        addDiscovered(
+                            DiscoveredServer(
+                                serviceName = ping.deviceName.ifBlank { "PocketCloud ($ip)" },
+                                address = "$scheme://$ip:$port",
+                                source = if (ip == "127.0.0.1") "เครื่องเดียวกัน (TLS)" else "Wi-Fi HTTPS (LAN Scan)",
+                                tlsCertSha256 = certFp
+                            )
                         )
-                    )
+                        true
+                    } else false
                 }
-            }
+            }.getOrDefault(false)
+            if (matched) return
         }
     }
 }

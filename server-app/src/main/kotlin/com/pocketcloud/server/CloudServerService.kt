@@ -185,6 +185,10 @@ class CloudServerService : Service() {
         stopServerComponents()
 
         val state = ServerStateRepository.state.value
+        val tlsIdentity = ServerSecurityStore.getOrCreateTlsIdentity(applicationContext)
+        val sslContext = com.pocketcloud.shared.TlsCertManager.createServerSslContext(tlsIdentity)
+        val certFp = tlsIdentity.sha256Fingerprint
+
         acquireLocks()
         startedAt = System.currentTimeMillis()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -201,7 +205,8 @@ class CloudServerService : Service() {
                     deviceName = s.deviceName,
                     accessPin = s.accessPin,
                     allowWrite = s.allowWrite,
-                    startedAt = startedAt
+                    startedAt = startedAt,
+                    tlsCertSha256 = certFp
                 )
             },
             onLog = { msg -> ServerStateRepository.addLog(msg) },
@@ -212,6 +217,7 @@ class CloudServerService : Service() {
             val server = EmbeddedHttpServer(
                 port = state.port,
                 handler = handler,
+                sslContext = sslContext,
                 onActiveConnectionsChanged = { count ->
                     ServerStateRepository.updateActiveConnections(count)
                 }
@@ -222,18 +228,22 @@ class CloudServerService : Service() {
             val actualPort = server.actualPort
             activeSession.set(true)
             ServerStateRepository.setRunning(true, actualPort = actualPort, error = null)
-            ServerStateRepository.addLog("เปิด HTTP Server แล้วที่พอร์ต $actualPort (โฟลเดอร์: ${state.folderName})")
+            ServerStateRepository.addLog(
+                "เปิด HTTPS Server (TLS 1.3/1.2) พอร์ต $actualPort • ลายนิ้วมือ: ${
+                    com.pocketcloud.shared.TlsCertManager.formatShortFingerprint(certFp)
+                }"
+            )
 
             val advertiser = NsdAdvertiser(applicationContext) { msg ->
                 ServerStateRepository.addLog(msg)
             }
-            advertiser.start(state.deviceName, actualPort, state.cloudCode)
+            advertiser.start(state.deviceName, actualPort, state.cloudCode, certFp)
             nsdAdvertiser = advertiser
 
             val beacon = LanDiscoveryBeacon(applicationContext) { msg ->
                 ServerStateRepository.addLog(msg)
             }
-            beacon.start(state.deviceName, actualPort, state.cloudCode)
+            beacon.start(state.deviceName, actualPort, state.cloudCode, certFp)
             lanBeacon = beacon
 
             // Zero-Config Cloud ID + Same-WAN Auto-Discovery Server (works on AP-isolated Wi-Fi & 4G/5G!)
@@ -249,6 +259,7 @@ class CloudServerService : Service() {
                     list.distinct()
                 },
                 handler = handler,
+                tlsCertSha256Provider = { certFp },
                 onStatusChanged = { online, statusMsg ->
                     ServerStateRepository.updateCloudStatus(online, statusMsg)
                     ServerStateRepository.addLog(statusMsg)
@@ -279,7 +290,7 @@ class CloudServerService : Service() {
             }
 
             updateOngoingNotification(actualPort)
-            startSelfDiagnosticsAndNetworkWatcher(scope, actualPort)
+            startSelfDiagnosticsAndNetworkWatcher(scope, actualPort, certFp)
         } catch (e: Exception) {
             ServerStateRepository.addLog("เปิดเซิร์ฟเวอร์ไม่สำเร็จ: ${e.message}")
             ServerStateRepository.setRunning(false, error = "เปิดเซิร์ฟเวอร์ไม่สำเร็จ: ${e.message}")
@@ -288,12 +299,17 @@ class CloudServerService : Service() {
         }
     }
 
-    private fun startSelfDiagnosticsAndNetworkWatcher(scope: CoroutineScope, actualPort: Int) {
+    private fun startSelfDiagnosticsAndNetworkWatcher(scope: CoroutineScope, actualPort: Int, certFp: String) {
         scope.launch {
-            ServerStateRepository.updateDiagnostics(null, "กำลังทดสอบความพร้อมของเซิร์ฟเวอร์...")
+            ServerStateRepository.updateDiagnostics(null, "กำลังทดสอบความพร้อมของเซิร์ฟเวอร์ (HTTPS/TLS)...")
+            val pinnedTls = com.pocketcloud.shared.TlsCertManager.createClientTlsConfig(expectedSha256 = certFp)
+            val pinnedDiagClient = diagClient.newBuilder()
+                .sslSocketFactory(pinnedTls.sslSocketFactory, pinnedTls.trustManager)
+                .hostnameVerifier(pinnedTls.hostnameVerifier)
+                .build()
             val loopbackOk = runCatching {
-                diagClient.newCall(
-                    Request.Builder().url("http://127.0.0.1:$actualPort/api/ping").get().build()
+                pinnedDiagClient.newCall(
+                    Request.Builder().url("https://127.0.0.1:$actualPort/api/ping").get().build()
                 ).execute().use { resp ->
                     val body = resp.body?.string() ?: return@use false
                     resp.isSuccessful && CloudProtocol.json.decodeFromString<PingResponse>(body).ok
@@ -308,11 +324,11 @@ class CloudServerService : Service() {
             } else null
 
             if (loopbackOk && itemCount != null) {
-                val msg = "ตรวจสอบตัวเองผ่าน: พอร์ต $actualPort พร้อม • พบไฟล์/โฟลเดอร์ $itemCount รายการ"
+                val msg = "HTTPS (TLS) พอร์ต $actualPort พร้อม • พบไฟล์/โฟลเดอร์ $itemCount รายการ"
                 ServerStateRepository.updateDiagnostics(true, msg)
                 ServerStateRepository.addLog(msg)
             } else {
-                val msg = "ตรวจพบปัญหาภายใน: loopback=$loopbackOk, อ่านโฟลเดอร์=${itemCount != null}"
+                val msg = "ตรวจพบปัญหาภายใน: loopbackTLS=$loopbackOk, อ่านโฟลเดอร์=${itemCount != null}"
                 ServerStateRepository.updateDiagnostics(false, msg)
                 ServerStateRepository.addLog(msg)
             }
@@ -327,7 +343,7 @@ class CloudServerService : Service() {
                     previousIps = currentIps
                     ServerStateRepository.refreshNetworkInfo()
                     val curState = ServerStateRepository.state.value
-                    nsdAdvertiser?.start(curState.deviceName, actualPort, curState.cloudCode)
+                    nsdAdvertiser?.start(curState.deviceName, actualPort, curState.cloudCode, certFp)
                     updateOngoingNotification(actualPort)
                 }
             }

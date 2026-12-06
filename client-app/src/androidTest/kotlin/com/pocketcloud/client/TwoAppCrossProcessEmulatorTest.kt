@@ -146,8 +146,8 @@ class TwoAppCrossProcessEmulatorTest {
         assertNotNull("Could not read Cloud ID (XXX-XXX) from PocketCloud Server screen", cloudIdNode)
         val realCloudId = cloudIdNode!!.text.trim()
 
-        val pinNode = scrollFind(device, Pattern.compile("^\\d{6}$"))
-        assertNotNull("Could not read 6-digit PIN from PocketCloud Server screen", pinNode)
+        val pinNode = scrollFind(device, Pattern.compile("^\\d{6,10}$"))
+        assertNotNull("Could not read PIN from PocketCloud Server screen", pinNode)
         val realPin = pinNode!!.text.trim()
         Log.i(tag, "Server ONLINE! Read realCloudId=$realCloudId, realPin=$realPin")
 

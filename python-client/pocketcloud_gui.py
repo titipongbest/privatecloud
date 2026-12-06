@@ -424,12 +424,14 @@ class PocketCloudDesktopApp:
             return
         idx = int(sel[0])
         if 0 <= idx < len(self.discovered):
-            self.address_var.set(self.discovered[idx].address)
+            srv = self.discovered[idx]
+            self.address_var.set(srv.address)
+            self._selected_cert_fp = srv.tls_cert_sha256
 
     def _on_discovered_double_click(self, _event) -> None:
         self._on_discovered_select(None)
         if self.pin_var.get().strip():
-            self.connect_clicked()
+            self.connect_clicked(tls_cert_sha256=getattr(self, "_selected_cert_fp", ""))
         else:
             self.pin_entry.focus_set()
 
@@ -446,7 +448,7 @@ class PocketCloudDesktopApp:
         entry = self.saved_servers[sel[0]]
         self.address_var.set(entry.get("address", ""))
         self.pin_var.set(entry.get("pin", ""))
-        self.connect_clicked()
+        self.connect_clicked(tls_cert_sha256=entry.get("tlsCertSha256", ""))
 
     def paste_code_clicked(self) -> None:
         try:
@@ -465,18 +467,19 @@ class PocketCloudDesktopApp:
             if parsed.pin:
                 self.pin_var.set(parsed.pin)
             self.connect_error_var.set("")
-            self.connect_clicked(raw_override=text)
+            self.connect_clicked(raw_override=text, tls_cert_sha256=parsed.tls_cert_sha256)
         else:
             self.address_var.set(text)
             self.connect_error_var.set("")
 
-    def connect_clicked(self, raw_override: Optional[str] = None) -> None:
+    def connect_clicked(self, raw_override: Optional[str] = None, tls_cert_sha256: str = "") -> None:
         raw_input = (raw_override or self.address_var.get()).strip()
         raw_pin = self.pin_var.get().strip()
         if not raw_input:
             self.connect_error_var.set("กรุณากรอกรหัส Cloud ID หรือ Server URL")
             return
 
+        initial_fp = tls_cert_sha256 or getattr(self, "_selected_cert_fp", "")
         self.connect_error_var.set("")
         self.connect_btn.configure(state=tk.DISABLED)
         self.status_var.set("กำลังเชื่อมต่อเครื่อง PocketCloud Server...")
@@ -491,12 +494,14 @@ class PocketCloudDesktopApp:
                 direct_url = ""
                 pin = raw_pin
                 display_addr = raw_input
+                cert_fp = initial_fp
 
                 if parsed:
                     pin = parsed.pin or raw_pin
                     cloud_id = normalize_cloud_code(parsed.cloud_id)
                     direct_url = parsed.url if not parsed.url.lower().startswith("cloud://") else ""
                     display_addr = format_cloud_code_display(cloud_id) if cloud_id else parsed.url
+                    cert_fp = parsed.tls_cert_sha256 or cert_fp
                 elif is_likely_cloud_code(raw_input):
                     cloud_id = normalize_cloud_code(raw_input)
                     display_addr = format_cloud_code_display(cloud_id)
@@ -504,20 +509,44 @@ class PocketCloudDesktopApp:
                     direct_url = normalize_base_url(raw_input)
                     display_addr = direct_url
 
+                if not cert_fp:
+                    for entry in self.saved_servers:
+                        if entry.get("address", "").lower() == display_addr.lower() or (
+                            cloud_id and normalize_cloud_code(entry.get("cloudId", "")) == cloud_id
+                        ):
+                            cert_fp = entry.get("tlsCertSha256", "")
+                            break
+
                 if cloud_id:
                     resolved = connect_via_cloud_code(
                         cloud_code=cloud_id,
                         pin=pin,
                         hint_urls=[direct_url] if direct_url else [],
+                        pinned_tls_cert_sha256=cert_fp,
                     )
                     bridge = resolved.bridge
-                    client = CloudApiClient(resolved.http_base_url, pin)
+                    effective_fp = resolved.tls_cert_sha256 or cert_fp
+                    client = CloudApiClient(
+                        resolved.http_base_url,
+                        pin,
+                        expected_tls_cert_sha256=effective_fp,
+                    )
                     info = client.get_server_info()
                     mode = resolved.mode
+                    cert_fp = info.tls_cert_sha256 or effective_fp
                 else:
-                    client = CloudApiClient(direct_url, pin)
+                    client = CloudApiClient(
+                        direct_url,
+                        pin,
+                        expected_tls_cert_sha256=cert_fp,
+                    )
                     info = client.get_server_info()
-                    mode = "Relay HTTPS" if client.base_url.startswith("https://") else "Direct Wi-Fi/LAN"
+                    cert_fp = info.tls_cert_sha256 or cert_fp
+                    mode = (
+                        "Direct HTTPS (TLS Pinned)"
+                        if client.base_url.startswith("https://") and cert_fp
+                        else ("Direct HTTPS (TLS)" if client.base_url.startswith("https://") else "Direct Wi-Fi/LAN")
+                    )
 
                 saved = _save_server_entry(
                     {
@@ -526,6 +555,7 @@ class PocketCloudDesktopApp:
                         "deviceName": info.device_name,
                         "rootFolderName": info.root_folder_name,
                         "cloudId": cloud_id,
+                        "tlsCertSha256": cert_fp,
                     }
                 )
                 self.root.after(

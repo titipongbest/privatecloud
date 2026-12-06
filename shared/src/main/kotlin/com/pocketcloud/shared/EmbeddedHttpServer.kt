@@ -18,21 +18,27 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
 
 /**
- * Lightweight, zero-dependency HTTP/1.1 streaming server designed for Android & JVM.
+ * Lightweight, zero-dependency HTTP/1.1 & HTTPS (TLS 1.3/1.2) streaming server designed for Android & JVM.
  * Supports dual-stack IPv4/IPv6 binding, Content-Length streaming, Transfer-Encoding: chunked uploads,
  * and unknown-length streaming downloads without buffering files in memory.
  */
 class EmbeddedHttpServer(
     private val port: Int,
     private val handler: CloudRequestHandler,
+    private val sslContext: SSLContext? = null,
     private val onActiveConnectionsChanged: (Int) -> Unit = {}
 ) {
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
     private val activeConnections = AtomicInteger(0)
+
+    val isTlsEnabled: Boolean
+        get() = sslContext != null
 
     val actualPort: Int
         get() = serverSocket?.localPort ?: port
@@ -51,9 +57,21 @@ class EmbeddedHttpServer(
         var lastError: Exception? = null
         for (candidatePort in candidates) {
             try {
-                val candidate = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(candidatePort), 128)
+                val candidate = if (sslContext != null) {
+                    (sslContext.serverSocketFactory.createServerSocket() as SSLServerSocket).apply {
+                        reuseAddress = true
+                        // Enforce modern TLS 1.3 / TLS 1.2 only
+                        val modern = supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
+                        if (modern.isNotEmpty()) {
+                            enabledProtocols = modern
+                        }
+                        bind(InetSocketAddress(candidatePort), 128)
+                    }
+                } else {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(candidatePort), 128)
+                    }
                 }
                 boundSocket = candidate
                 break

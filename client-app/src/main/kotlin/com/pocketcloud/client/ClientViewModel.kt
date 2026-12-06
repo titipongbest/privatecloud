@@ -90,7 +90,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         val displayAddress: String,
         val pin: String,
         val cloudId: String,
-        val directUrl: String
+        val directUrl: String,
+        val tlsCertSha256: String = ""
     )
 
     private data class CachedDirectory(
@@ -160,7 +161,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             rawInput = remembered.address,
             rawPin = remembered.pin,
             explicitCloudId = remembered.cloudId,
-            hintUrl = remembered.address.takeIf { it.startsWith("http", ignoreCase = true) }.orEmpty()
+            hintUrl = remembered.address.takeIf { it.startsWith("http", ignoreCase = true) }.orEmpty(),
+            explicitTlsCertSha256 = remembered.tlsCertSha256
         )
     }
 
@@ -236,7 +238,13 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                     connectError = null
                 )
             }
-            connect(rawInput = bestInput, rawPin = parsed.pin, explicitCloudId = parsed.cloudId, hintUrl = parsed.url)
+            connect(
+                rawInput = bestInput,
+                rawPin = parsed.pin,
+                explicitCloudId = parsed.cloudId,
+                hintUrl = parsed.url,
+                explicitTlsCertSha256 = parsed.tlsCertSha256
+            )
         } else if (raw.startsWith("http://", ignoreCase = true) ||
             raw.startsWith("https://", ignoreCase = true) ||
             CloudCrypto.isLikelyCloudCode(raw)
@@ -252,7 +260,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         rawInput: String = _state.value.addressInput,
         rawPin: String = _state.value.pinInput,
         explicitCloudId: String = "",
-        hintUrl: String = ""
+        hintUrl: String = "",
+        explicitTlsCertSha256: String = ""
     ) {
         val trimmedInput = rawInput.trim()
         if (trimmedInput.isBlank()) return
@@ -276,7 +285,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                     } else parsedLink.url,
                     pin = effectivePin,
                     cloudId = parsedLink.cloudId,
-                    directUrl = parsedLink.url.takeUnless { it.startsWith("cloud://", ignoreCase = true) }.orEmpty()
+                    directUrl = parsedLink.url.takeUnless { it.startsWith("cloud://", ignoreCase = true) }.orEmpty(),
+                    tlsCertSha256 = parsedLink.tlsCertSha256.ifBlank { explicitTlsCertSha256 }
                 )
             )
             return
@@ -293,15 +303,24 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             detectedCloudCode.isBlank() -> trimmedInput
             else -> ""
         }
+        val displayAddr = if (detectedCloudCode.isNotBlank()) {
+            CloudCrypto.formatCloudCodeDisplay(detectedCloudCode)
+        } else CloudApiClient.normalizeBaseUrl(trimmedInput)
+
+        // Look up any previously TOFU-pinned TLS cert fingerprint for this saved server
+        val savedPinFp = _state.value.savedServers.firstOrNull { existing ->
+            existing.address.equals(displayAddr, ignoreCase = true) ||
+                (detectedCloudCode.isNotBlank() && existing.cloudId.equals(detectedCloudCode, ignoreCase = true))
+        }?.tlsCertSha256.orEmpty()
+        val effectiveFp = explicitTlsCertSha256.ifBlank { savedPinFp }
 
         performConnection(
             ConnectionSpec(
-                displayAddress = if (detectedCloudCode.isNotBlank()) {
-                    CloudCrypto.formatCloudCodeDisplay(detectedCloudCode)
-                } else CloudApiClient.normalizeBaseUrl(trimmedInput),
+                displayAddress = displayAddr,
                 pin = cleanPin,
                 cloudId = detectedCloudCode,
-                directUrl = effectiveDirectUrl
+                directUrl = effectiveDirectUrl,
+                tlsCertSha256 = effectiveFp
             )
         )
     }
@@ -312,21 +331,25 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 cloudCode = spec.cloudId,
                 pin = spec.pin,
                 hintUrls = listOfNotNull(spec.directUrl.takeIf { it.isNotBlank() }),
-                directUrlTester = { candidateUrl, candidatePin ->
+                pinnedTlsCertSha256 = spec.tlsCertSha256,
+                directUrlTesterWithPin = { candidateUrl, candidatePin, certFp ->
                     val probeClient = CloudApiClient(
                         baseUrl = candidateUrl,
                         accessPin = candidatePin,
                         context = appContext,
-                        connectTimeoutSec = 2L
+                        connectTimeoutSec = 2L,
+                        expectedTlsCertSha256 = certFp
                     )
                     probeClient.getServerInfo()
                     true
                 }
             )
+            val effectiveFp = resolved.tlsCertSha256.ifBlank { spec.tlsCertSha256 }
             val client = CloudApiClient(
                 baseUrl = resolved.httpBaseUrl,
                 accessPin = spec.pin,
-                context = appContext
+                context = appContext,
+                expectedTlsCertSha256 = if (resolved.bridge == null) effectiveFp else ""
             )
             val info = try {
                 client.getServerInfo()
@@ -339,13 +362,20 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             val client = CloudApiClient(
                 baseUrl = spec.directUrl,
                 accessPin = spec.pin,
-                context = appContext
+                context = appContext,
+                expectedTlsCertSha256 = spec.tlsCertSha256
             )
             val info = client.getServerInfo()
-            val mode = if (client.normalizedBaseUrl.startsWith("https://", ignoreCase = true)) {
-                "Relay HTTPS"
-            } else {
-                "Direct Wi-Fi/LAN"
+            val mode = when {
+                client.normalizedBaseUrl.startsWith("https://", ignoreCase = true) -> {
+                    val host = runCatching { java.net.URI(client.normalizedBaseUrl).host.orEmpty() }.getOrDefault("")
+                    if (com.pocketcloud.shared.TlsCertManager.isPrivateOrLocalHost(host)) {
+                        "Direct HTTPS (TLS Pinned)"
+                    } else {
+                        "Relay HTTPS"
+                    }
+                }
+                else -> "Direct Wi-Fi/LAN"
             }
             return Triple(client, info, mode to null)
         }
@@ -360,18 +390,23 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val (finalClient, finalInfo, modeAndBridge) = establishSession(spec)
                 val (finalMode, newBridge) = modeAndBridge
+                val pinnedFp = spec.tlsCertSha256
+                    .ifBlank { finalInfo.tlsCertSha256 }
+                    .ifBlank { finalClient.observedCertSha256 }
+                val pinnedSpec = spec.copy(tlsCertSha256 = pinnedFp)
 
-                activeConnectionSpec = spec
+                activeConnectionSpec = pinnedSpec
                 activeTunnelBridge = newBridge
                 activeApiClient = finalClient
                 discoveryManager.stopDiscovery()
 
                 val savedEntry = SavedServer(
-                    address = spec.displayAddress,
-                    pin = spec.pin,
+                    address = pinnedSpec.displayAddress,
+                    pin = pinnedSpec.pin,
                     deviceName = finalInfo.deviceName,
                     rootFolderName = finalInfo.rootFolderName,
-                    cloudId = spec.cloudId
+                    cloudId = pinnedSpec.cloudId,
+                    tlsCertSha256 = pinnedFp
                 )
                 val updatedSaved = savedStore.save(savedEntry)
                 savedStore.setAutoConnectServer(savedEntry)
@@ -409,6 +444,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 closeBridgeQuietly()
                 val friendlyError = when (e) {
                     is CloudAuthException -> "รหัส PIN ไม่ถูกต้อง กรุณาตรวจสอบรหัส PIN บนเครื่อง Server"
+                    is javax.net.ssl.SSLHandshakeException, is javax.net.ssl.SSLException ->
+                        "การยืนยันความปลอดภัย TLS ล้มเหลว (${e.message ?: "ใบรับรองไม่ตรงกัน"}) — หากเครื่อง Server ติดตั้งใหม่ให้ลบรายการเก่าแล้วสแกน QR ใหม่"
                     is SocketTimeoutException ->
                         "เชื่อมต่อหมดเวลา (Timeout) — หาก Wi-Fi บล็อกระหว่างเครื่อง (AP Isolation) ให้ใช้รหัส Cloud ID 6 ตัว หรือสแกน QR จากหน้า Server ได้เลย"
                     is ConnectException ->
@@ -483,6 +520,13 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 activeApiClient = newClient
                 autoReconnectLoopJob?.cancel()
 
+                val resolvedPinFp = newInfo.tlsCertSha256.ifBlank {
+                    newClient.observedCertSha256.ifBlank { spec.tlsCertSha256 }
+                }
+                if (resolvedPinFp.isNotBlank() && spec.tlsCertSha256.isBlank()) {
+                    activeConnectionSpec = spec.copy(tlsCertSha256 = resolvedPinFp)
+                }
+
                 CloudSessionPool.registerUiSession(
                     context = appContext,
                     server = SavedServer(
@@ -490,7 +534,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                         pin = spec.pin,
                         deviceName = newInfo.deviceName,
                         rootFolderName = newInfo.rootFolderName,
-                        cloudId = spec.cloudId
+                        cloudId = spec.cloudId,
+                        tlsCertSha256 = resolvedPinFp
                     ),
                     client = newClient,
                     serverInfo = newInfo,

@@ -12,6 +12,7 @@ data class SavedServer(
     val deviceName: String,
     val rootFolderName: String = "",
     val cloudId: String = "",
+    val tlsCertSha256: String = "",
     val lastConnectedAt: Long = System.currentTimeMillis()
 )
 
@@ -22,7 +23,7 @@ class SavedServersStore(context: Context) {
     private val autoConnectKey = "auto_connect_server_v1_json"
 
     fun loadAll(): List<SavedServer> {
-        val raw = prefs.getString(key, null) ?: return emptyList()
+        val raw = ClientSecurityStore.decryptString(prefs.getString(key, null)) ?: return emptyList()
         return runCatching {
             CloudProtocol.json.decodeFromString<List<SavedServer>>(raw)
                 .sortedByDescending { it.lastConnectedAt }
@@ -30,7 +31,7 @@ class SavedServersStore(context: Context) {
     }
 
     fun getAutoConnectServer(): SavedServer? {
-        val raw = prefs.getString(autoConnectKey, null) ?: return null
+        val raw = ClientSecurityStore.decryptString(prefs.getString(autoConnectKey, null)) ?: return null
         return runCatching {
             CloudProtocol.json.decodeFromString<SavedServer>(raw)
         }.getOrNull()
@@ -40,7 +41,8 @@ class SavedServersStore(context: Context) {
         if (server == null) {
             prefs.edit().remove(autoConnectKey).apply()
         } else {
-            prefs.edit().putString(autoConnectKey, CloudProtocol.json.encodeToString(server)).apply()
+            val jsonText = CloudProtocol.json.encodeToString(server)
+            prefs.edit().putString(autoConnectKey, ClientSecurityStore.encryptString(jsonText)).apply()
         }
     }
 
@@ -51,7 +53,8 @@ class SavedServersStore(context: Context) {
         } + server)
             .sortedByDescending { it.lastConnectedAt }
             .take(12)
-        prefs.edit().putString(key, CloudProtocol.json.encodeToString(updated)).apply()
+        val jsonText = CloudProtocol.json.encodeToString(updated)
+        prefs.edit().putString(key, ClientSecurityStore.encryptString(jsonText)).apply()
         CloudSessionPool.notifyRootsChanged(appContext)
         return updated
     }
@@ -60,7 +63,8 @@ class SavedServersStore(context: Context) {
         val current = loadAll()
         val removed = current.filter { it.address.equals(address, ignoreCase = true) }
         val updated = current.filterNot { it.address.equals(address, ignoreCase = true) }
-        prefs.edit().putString(key, CloudProtocol.json.encodeToString(updated)).apply()
+        val jsonText = CloudProtocol.json.encodeToString(updated)
+        prefs.edit().putString(key, ClientSecurityStore.encryptString(jsonText)).apply()
         val auto = getAutoConnectServer()
         if (auto != null && removed.any {
                 it.address.equals(auto.address, ignoreCase = true) ||

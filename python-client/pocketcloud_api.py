@@ -12,7 +12,13 @@ from typing import Callable, List, Optional
 
 import requests
 
-from pocketcloud_protocol import HEADER_TOKEN, normalize_base_url, url_encode
+from pocketcloud_protocol import (
+    HEADER_TOKEN,
+    build_tls_session,
+    normalize_base_url,
+    normalize_fingerprint,
+    url_encode,
+)
 
 
 class CloudApiError(Exception):
@@ -26,8 +32,9 @@ class ServerInfo:
     device_name: str
     root_folder_name: str
     allow_write: bool
-    version: str = "1.1"
+    version: str = "1.4"
     started_at: int = 0
+    tls_cert_sha256: str = ""
 
 
 @dataclass
@@ -71,13 +78,22 @@ class _ProgressFileReader:
 
 
 class CloudApiClient:
-    def __init__(self, base_url: str, access_pin: str, timeout: float = 15.0):
+    def __init__(
+        self,
+        base_url: str,
+        access_pin: str,
+        timeout: float = 15.0,
+        expected_tls_cert_sha256: str = "",
+    ):
         self.base_url = normalize_base_url(base_url)
         self.access_pin = access_pin.strip()
         self.timeout = timeout
-        self._session = requests.Session()
-        # Bypass corporate HTTP proxy for local LAN/loopback addresses
-        self._session.trust_env = not self.base_url.startswith(("http://127.", "http://192.168.", "http://10.", "http://172."))
+        self.expected_tls_cert_sha256 = normalize_fingerprint(expected_tls_cert_sha256)
+        self._session = build_tls_session(
+            self.base_url,
+            expected_sha256=self.expected_tls_cert_sha256,
+            allow_tofu_for_private=True,
+        )
 
     def _headers(self, extra: Optional[dict] = None) -> dict:
         hdrs = {}
@@ -104,6 +120,8 @@ class CloudApiClient:
                 msg = "เซิร์ฟเวอร์เปิดโหมดอ่านอย่างเดียว"
             elif resp.status_code == 404:
                 msg = "ไม่พบไฟล์หรือโฟลเดอร์"
+            elif resp.status_code == 429:
+                msg = "ลองรหัส PIN ผิดหลายครั้ง กรุณารอสักครู่แล้วลองใหม่"
             elif resp.status_code in (502, 503, 504):
                 msg = "เครื่องเซิร์ฟเวอร์ออฟไลน์หรือไม่ตอบสนอง"
             else:
@@ -122,8 +140,9 @@ class CloudApiClient:
             device_name=d.get("deviceName", "PocketCloud"),
             root_folder_name=d.get("rootFolderName", "Shared Folder"),
             allow_write=bool(d.get("allowWrite", False)),
-            version=d.get("version", "1.1"),
+            version=d.get("version", "1.4"),
             started_at=int(d.get("startedAt", 0)),
+            tls_cert_sha256=normalize_fingerprint(d.get("tlsCertSha256", "")),
         )
 
     def list_files(self, relative_path: str = "") -> List[CloudItem]:

@@ -26,7 +26,7 @@ class NsdAdvertiser(
         return cleaned.substring(0, end).ifBlank { "PocketCloud" }
     }
 
-    fun start(serviceName: String, port: Int, cloudCode: String = "") {
+    fun start(serviceName: String, port: Int, cloudCode: String = "", tlsCertSha256: String = "") {
         stop()
         val manager = nsdManager ?: return
         val localIps = NetworkUtils.getLocalIpAddresses(appContext).take(4).joinToString(",")
@@ -34,11 +34,15 @@ class NsdAdvertiser(
             this.serviceName = sanitizeServiceName(serviceName)
             this.serviceType = CloudProtocol.NSD_SERVICE_TYPE
             this.port = port
+            runCatching { setAttribute("tls", "1") }
             if (localIps.isNotBlank()) {
                 runCatching { setAttribute("ips", localIps) }
             }
             if (cloudCode.isNotBlank()) {
                 runCatching { setAttribute("cid", cloudCode) }
+            }
+            if (tlsCertSha256.isNotBlank()) {
+                runCatching { setAttribute("fp", tlsCertSha256) }
             }
         }
 

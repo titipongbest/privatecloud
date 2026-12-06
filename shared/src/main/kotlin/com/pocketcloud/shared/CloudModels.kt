@@ -15,7 +15,9 @@ data class DiscoveryBeacon(
     val app: String = "PocketCloud",
     val deviceName: String = "",
     val port: Int = CloudProtocol.DEFAULT_PORT,
-    val cloudId: String = ""
+    val cloudId: String = "",
+    val tls: Boolean = true,
+    val tlsCertSha256: String = ""
 )
 
 @Serializable
@@ -24,7 +26,8 @@ data class ServerInfo(
     val rootFolderName: String,
     val allowWrite: Boolean,
     val version: String = CloudProtocol.PROTOCOL_VERSION,
-    val startedAt: Long = 0L
+    val startedAt: Long = 0L,
+    val tlsCertSha256: String = ""
 )
 
 @Serializable
@@ -57,7 +60,8 @@ data class ConnectionPayload(
     val url: String = "",
     val pin: String = "",
     val name: String = "PocketCloud",
-    val cloudId: String = ""
+    val cloudId: String = "",
+    val tlsCertSha256: String = ""
 )
 
 @Serializable

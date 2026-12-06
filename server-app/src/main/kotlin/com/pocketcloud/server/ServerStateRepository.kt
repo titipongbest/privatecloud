@@ -24,6 +24,7 @@ data class ServerUiState(
     val port: Int = CloudProtocol.DEFAULT_PORT,
     val accessPin: String = "",
     val cloudCode: String = "",
+    val tlsCertSha256: String = "",
     val cloudOnline: Boolean = false,
     val cloudStatusText: String = "",
     val allowWrite: Boolean = true,
@@ -72,11 +73,13 @@ object ServerStateRepository {
         initialized = true
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedUri = prefs.getString(KEY_FOLDER_URI, null)
-        val savedPin = prefs.getString(KEY_PIN, null)?.takeIf { it.isNotBlank() } ?: generatePin()
+        val savedPin = ServerSecurityStore.decryptString(prefs.getString(KEY_PIN, null))
+            ?.takeIf { it.isNotBlank() } ?: generatePin()
         val savedCloudCode = prefs.getString(KEY_CLOUD_CODE, null)
             ?.let { CloudCrypto.normalizeCloudCode(it) }
             ?.takeIf { it.length >= 6 }
             ?: CloudCrypto.generateCloudCode()
+        val tlsIdentity = ServerSecurityStore.getOrCreateTlsIdentity(ctx)
         val savedPort = prefs.getInt(KEY_PORT, CloudProtocol.DEFAULT_PORT)
         val allowWrite = prefs.getBoolean(KEY_ALLOW_WRITE, true)
         val deviceName = prefs.getString(KEY_DEVICE_NAME, null)
@@ -87,7 +90,7 @@ object ServerStateRepository {
             ?.takeIf { it.isNotBlank() } ?: generateRoomId()
 
         prefs.edit()
-            .putString(KEY_PIN, savedPin)
+            .putString(KEY_PIN, ServerSecurityStore.encryptString(savedPin))
             .putString(KEY_CLOUD_CODE, savedCloudCode)
             .putString(KEY_RELAY_ROOM, relayRoom)
             .apply()
@@ -99,6 +102,7 @@ object ServerStateRepository {
                 port = savedPort,
                 accessPin = savedPin,
                 cloudCode = savedCloudCode,
+                tlsCertSha256 = tlsIdentity.sha256Fingerprint,
                 allowWrite = allowWrite,
                 relayEnabled = relayEnabled,
                 relayUrl = relayUrl,
@@ -194,7 +198,7 @@ object ServerStateRepository {
             .edit()
             .putString(KEY_DEVICE_NAME, cleanDevice)
             .putInt(KEY_PORT, safePort)
-            .putString(KEY_PIN, cleanPin)
+            .putString(KEY_PIN, ServerSecurityStore.encryptString(cleanPin))
             .putBoolean(KEY_ALLOW_WRITE, effectiveWrite)
             .putBoolean(KEY_RELAY_ENABLED, relayEnabled)
             .putString(KEY_RELAY_URL, cleanRelayUrl)
@@ -219,10 +223,10 @@ object ServerStateRepository {
         val newPin = generatePin()
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_PIN, newPin)
+            .putString(KEY_PIN, ServerSecurityStore.encryptString(newPin))
             .apply()
         _state.update { it.copy(accessPin = newPin) }
-        addLog("สร้างรหัส PIN ใหม่แล้ว")
+        addLog("สร้างรหัส PIN ใหม่แบบปลอดภัย (SecureRandom 8 หลัก) แล้ว")
     }
 
     fun regenerateCloudCode(context: Context) {
@@ -237,14 +241,14 @@ object ServerStateRepository {
 
     fun refreshNetworkInfo() {
         val port = _state.value.port
-        val urls = NetworkUtils.getLocalIpAddresses(appContext).map { "http://$it:$port" }
+        val urls = NetworkUtils.getLocalIpAddresses(appContext).map { "https://$it:$port" }
         _state.update { it.copy(localUrls = urls) }
     }
 
     fun setRunning(running: Boolean, actualPort: Int? = null, error: String? = null) {
         _state.update { current ->
             val port = actualPort ?: current.port
-            val urls = NetworkUtils.getLocalIpAddresses(appContext).map { "http://$it:$port" }
+            val urls = NetworkUtils.getLocalIpAddresses(appContext).map { "https://$it:$port" }
             current.copy(
                 isRunning = running,
                 port = port,
@@ -301,13 +305,14 @@ object ServerStateRepository {
         _state.update { it.copy(logs = emptyList()) }
     }
 
-    private fun generatePin(): String = Random.nextInt(100000, 999999).toString()
+    private fun generatePin(): String = CloudCrypto.generateStrongPin(8)
 
     private fun generateRoomId(): String {
         val chars = "abcdefghjkmnpqrstuvwxyz23456789"
+        val rng = java.security.SecureRandom()
         return buildString {
             append("cloud-")
-            repeat(8) { append(chars[Random.nextInt(chars.length)]) }
+            repeat(10) { append(chars[rng.nextInt(chars.length)]) }
         }
     }
 }

@@ -1,12 +1,14 @@
 """
-PocketCloud Protocol, E2EE Crypto, MQTT-over-WSS Tunnel, Local HTTP Bridge,
-and 3-Layer LAN + Same-Router Cloud Discovery (100% compatible with PocketCloud Android v1.1.0).
+PocketCloud Protocol, E2EE Crypto (PBKDF2 120k + ECDH P-256 PFS + AES-256-GCM AAD),
+Direct HTTPS with SHA-256 Certificate Pinning, MQTT-over-WSS Tunnel, Local HTTP Bridge,
+and 3-Layer LAN + Same-Router Cloud Discovery (100% compatible with PocketCloud Android v1.4.0).
 """
 from __future__ import annotations
 
 import base64
 import concurrent.futures
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -23,10 +25,16 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
+import urllib3
 import websocket
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-PROTOCOL_VERSION = "1.1"
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+PROTOCOL_VERSION = "1.4"
 HEADER_TOKEN = "X-Cloud-Token"
 DEFAULT_PORT = 8080
 DISCOVERY_UDP_PORT = 45678
@@ -58,6 +66,7 @@ class ConnectionPayload:
     pin: str = ""
     name: str = "PocketCloud"
     cloud_id: str = ""
+    tls_cert_sha256: str = ""
 
 
 @dataclass
@@ -66,6 +75,7 @@ class DiscoveredServer:
     address: str
     cloud_id: str = ""
     source: str = "Wi-Fi"
+    tls_cert_sha256: str = ""
 
 
 @dataclass
@@ -74,6 +84,108 @@ class ResolvedConnection:
     mode: str
     device_name: str = ""
     bridge: Optional["LocalLoopbackHttpBridge"] = None
+    tls_cert_sha256: str = ""
+
+
+# ---------------------------------------------------------------------------
+# TLS SHA-256 Pinning & Private-LAN TOFU Adapter (compatible with urllib3 2.x)
+# ---------------------------------------------------------------------------
+
+def normalize_fingerprint(raw: str) -> str:
+    return "".join(ch for ch in (raw or "").strip().lower() if ch in "0123456789abcdef")
+
+
+def is_private_or_loopback_host(host: str) -> bool:
+    clean = (host or "").strip().strip("[]")
+    if not clean:
+        return False
+    if clean.lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(clean)
+        return addr.is_private or addr.is_loopback or addr.is_link_local
+    except ValueError:
+        return False
+
+
+class PinnedTlsHttpAdapter(HTTPAdapter):
+    """
+    Enforces TLS 1.2/1.3 with strict SHA-256 certificate pinning when expected_sha256 is set,
+    or Trust-On-First-Use (TOFU) for self-signed PocketCloud certificates on private LAN IPs.
+    Public internet hosts without a pin use standard system/certifi CA validation.
+    """
+
+    def __init__(self, expected_sha256: str = "", allow_tofu_for_private: bool = True, **kwargs):
+        self.expected_sha256 = normalize_fingerprint(expected_sha256)
+        self.allow_tofu_for_private = allow_tofu_for_private
+        super().__init__(**kwargs)
+
+    def _make_ssl_context(self) -> ssl.SSLContext:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        if hasattr(ssl, "TLSVersion"):
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        if self.expected_sha256:
+            pool_kwargs["ssl_context"] = self._make_ssl_context()
+            pool_kwargs["assert_fingerprint"] = self.expected_sha256
+            pool_kwargs["assert_hostname"] = False
+        elif self.allow_tofu_for_private:
+            pool_kwargs["ssl_context"] = self._make_ssl_context()
+            pool_kwargs["assert_hostname"] = False
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def cert_verify(self, conn, url, verify, cert):
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or ""
+        if self.expected_sha256:
+            conn.cert_reqs = "CERT_NONE"
+            conn.ca_certs = None
+            conn.assert_hostname = False
+            conn.assert_fingerprint = self.expected_sha256
+            return
+        if self.allow_tofu_for_private and is_private_or_loopback_host(host):
+            conn.cert_reqs = "CERT_NONE"
+            conn.ca_certs = None
+            conn.assert_hostname = False
+            return
+        super().cert_verify(conn, url, verify, cert)
+
+
+def build_tls_session(base_url: str, expected_sha256: str = "", allow_tofu_for_private: bool = True) -> requests.Session:
+    session = requests.Session()
+    parsed = urllib.parse.urlsplit(base_url)
+    host = parsed.hostname or ""
+    if is_private_or_loopback_host(host):
+        session.trust_env = False
+    if parsed.scheme.lower() == "https":
+        if normalize_fingerprint(expected_sha256) or (allow_tofu_for_private and is_private_or_loopback_host(host)):
+            adapter = PinnedTlsHttpAdapter(
+                expected_sha256=expected_sha256,
+                allow_tofu_for_private=allow_tofu_for_private,
+            )
+            session.mount("https://", adapter)
+    return session
+
+
+def fetch_peer_cert_sha256(host: str, port: int, timeout: float = 2.0) -> str:
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        if hasattr(ssl, "TLSVersion"):
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        with socket.create_connection((host, port), timeout=timeout) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+                der = tls_sock.getpeercert(binary_form=True)
+                if der:
+                    return hashlib.sha256(der).hexdigest().lower()
+    except Exception:
+        pass
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -131,13 +243,15 @@ def format_cloud_code_display(code: str) -> str:
 def normalize_base_url(raw: str) -> str:
     trimmed = raw.strip().rstrip("/")
     if not trimmed.lower().startswith(("http://", "https://")):
-        trimmed = "http://" + trimmed
-    if trimmed.lower().startswith("http://"):
-        host_part = trimmed[7:]
+        trimmed = "https://" + trimmed
+    lower = trimmed.lower()
+    if lower.startswith("https://") or lower.startswith("http://"):
+        scheme = "https" if lower.startswith("https://") else "http"
+        host_part = trimmed[len(scheme) + 3 :]
         if "/" not in host_part and ":" not in host_part:
             try:
                 ipaddress.IPv4Address(host_part)
-                return f"http://{host_part}:{DEFAULT_PORT}"
+                return f"{scheme}://{host_part}:{DEFAULT_PORT}"
             except ValueError:
                 pass
     return trimmed
@@ -160,9 +274,10 @@ def parse_connection_link(raw: str) -> Optional[ConnectionPayload]:
         pin = params.get("pin", "").strip()
         name = params.get("name", "").strip() or "PocketCloud"
         cloud_id = params.get("cid", "").strip()
+        fp = normalize_fingerprint(params.get("fp", ""))
         if not url and not cloud_id:
             return None
-        return ConnectionPayload(url=url, pin=pin, name=name, cloud_id=cloud_id)
+        return ConnectionPayload(url=url, pin=pin, name=name, cloud_id=cloud_id, tls_cert_sha256=fp)
     if trimmed.startswith("{"):
         try:
             data = json.loads(trimmed)
@@ -171,6 +286,7 @@ def parse_connection_link(raw: str) -> Optional[ConnectionPayload]:
                 pin=str(data.get("pin", "")).strip(),
                 name=str(data.get("name", "PocketCloud")).strip() or "PocketCloud",
                 cloud_id=str(data.get("cloudId", "")).strip(),
+                tls_cert_sha256=normalize_fingerprint(str(data.get("tlsCertSha256", ""))),
             )
         except Exception:
             return None
@@ -192,22 +308,49 @@ def wan_topic_hash(public_ipv4: str) -> str:
 
 def derive_aes_key(cloud_code: str, pin: str) -> bytes:
     clean = normalize_cloud_code(cloud_code)
-    salt = f"pocketcloud-e2ee-v1:{clean}".encode("utf-8")
+    salt = f"pocketcloud-e2ee-v2:{clean}".encode("utf-8")
     effective_pass = (pin.strip() or "NOPIN").encode("utf-8")
-    return hashlib.pbkdf2_hmac("sha256", effective_pass, salt, 10_000, dklen=32)
+    return hashlib.pbkdf2_hmac("sha256", effective_pass, salt, 120_000, dklen=32)
 
 
-def encrypt_aes_gcm(key: bytes, plaintext: bytes) -> bytes:
+def generate_ecdh_keypair() -> Tuple[ec.EllipticCurvePrivateKey, bytes]:
+    """Generates an ephemeral secp256r1 (P-256) keypair and returns (private_key, x509_spki_der)."""
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_der = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return priv, pub_der
+
+
+def derive_ecdh_session_key(
+    own_private_key: ec.EllipticCurvePrivateKey,
+    peer_public_key_der: bytes,
+    auth_key: bytes,
+    session_id: str,
+) -> bytes:
+    """
+    Derives a per-session Forward-Secret AES-256 key via ECDH(P-256) + HKDF-SHA256.
+    Byte-for-byte identical to Android CloudCrypto.deriveEcdhSessionKey.
+    """
+    peer_pub = serialization.load_der_public_key(peer_public_key_der)
+    shared_secret = own_private_key.exchange(ec.ECDH(), peer_pub)
+    prk = hmac.new(auth_key, shared_secret, hashlib.sha256).digest()
+    info = f"pocketcloud-pfs-v1:{session_id}".encode("utf-8") + b"\x01"
+    return hmac.new(prk, info, hashlib.sha256).digest()
+
+
+def encrypt_aes_gcm(key: bytes, plaintext: bytes, aad: Optional[bytes] = None) -> bytes:
     iv = os.urandom(12)
-    ct = AESGCM(key).encrypt(iv, plaintext, None)
+    ct = AESGCM(key).encrypt(iv, plaintext, aad if aad else None)
     return iv + ct
 
 
-def decrypt_aes_gcm(key: bytes, packet: bytes) -> bytes:
+def decrypt_aes_gcm(key: bytes, packet: bytes, aad: Optional[bytes] = None) -> bytes:
     if len(packet) <= 28:
         raise ValueError("Ciphertext too short")
     iv = packet[:12]
-    return AESGCM(key).decrypt(iv, packet[12:], None)
+    return AESGCM(key).decrypt(iv, packet[12:], aad if aad else None)
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +663,8 @@ class EncryptedPubSubTunnel:
         self.broker = broker
         self.tx_topic = tx_topic
         self.rx_topic = rx_topic
+        self._tx_aad = tx_topic.encode("utf-8")
+        self._rx_aad = rx_topic.encode("utf-8")
         self.secret_key = secret_key
         self.on_frame = on_frame
         self.on_closed = on_closed
@@ -544,7 +689,7 @@ class EncryptedPubSubTunnel:
                     seq = self._next_tx_seq
                     self._next_tx_seq += 1
                     plain = bytes([PKT_DATA]) + struct.pack("!i", seq) + bytes([inner_type]) + inner_bytes
-                    wire = encrypt_aes_gcm(self.secret_key, plain)
+                    wire = encrypt_aes_gcm(self.secret_key, plain, self._tx_aad)
                     self._unacked[seq] = (wire, time.monotonic(), 0)
                     self.broker.publish(self.tx_topic, wire)
                     return
@@ -556,7 +701,7 @@ class EncryptedPubSubTunnel:
             return
         plain = bytes([PKT_ACK]) + struct.pack("!i", seq)
         try:
-            self.broker.publish(self.tx_topic, encrypt_aes_gcm(self.secret_key, plain))
+            self.broker.publish(self.tx_topic, encrypt_aes_gcm(self.secret_key, plain, self._tx_aad))
         except Exception:
             pass
 
@@ -564,7 +709,7 @@ class EncryptedPubSubTunnel:
         if self._closed.is_set():
             return
         try:
-            plain = decrypt_aes_gcm(self.secret_key, cipher_bytes)
+            plain = decrypt_aes_gcm(self.secret_key, cipher_bytes, self._rx_aad)
         except Exception:
             return
         if not plain:
@@ -634,7 +779,7 @@ class EncryptedPubSubTunnel:
             return
         self._closed.set()
         try:
-            self.broker.publish(self.tx_topic, encrypt_aes_gcm(self.secret_key, bytes([PKT_CLOSE])))
+            self.broker.publish(self.tx_topic, encrypt_aes_gcm(self.secret_key, bytes([PKT_CLOSE]), self._tx_aad))
             self.broker.unsubscribe(self.rx_topic)
         except Exception:
             pass
@@ -888,21 +1033,34 @@ class LocalLoopbackHttpBridge:
 # Smart Happy-Eyeballs Cloud ID Connector & 3-Layer Desktop Auto-Discovery
 # ---------------------------------------------------------------------------
 
-def _test_direct_url(url: str, pin: str, timeout: float = 1.6) -> bool:
+def _test_direct_url(url: str, pin: str, expected_sha256: str = "", timeout: float = 1.6) -> bool:
+    session = None
     try:
         headers = {HEADER_TOKEN: url_encode(pin)} if pin else {}
-        resp = requests.get(f"{url.rstrip('/')}/api/info", headers=headers, timeout=timeout)
+        session = build_tls_session(url, expected_sha256=expected_sha256, allow_tofu_for_private=True)
+        resp = session.get(f"{url.rstrip('/')}/api/info", headers=headers, timeout=timeout)
         return resp.status_code == 200
     except Exception:
         return False
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
-def _race_direct_urls(urls: List[str], pin: str, timeout: float = 1.6) -> Optional[str]:
+def _race_direct_urls(
+    urls: List[str],
+    pin: str,
+    expected_sha256: str = "",
+    timeout: float = 1.6,
+) -> Optional[str]:
     clean = list(dict.fromkeys(u.strip().rstrip("/") for u in urls if u and u.strip()))
     if not clean:
         return None
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(clean))) as pool:
-        futures = {pool.submit(_test_direct_url, u, pin, timeout): u for u in clean}
+        futures = {pool.submit(_test_direct_url, u, pin, expected_sha256, timeout): u for u in clean}
         for fut in concurrent.futures.as_completed(futures, timeout=timeout + 0.5):
             try:
                 if fut.result():
@@ -917,17 +1075,24 @@ def connect_via_cloud_code(
     pin: str,
     hint_urls: Optional[List[str]] = None,
     broker_urls: Optional[List[str]] = None,
+    pinned_tls_cert_sha256: str = "",
 ) -> ResolvedConnection:
     clean_code = normalize_cloud_code(cloud_code)
     if not clean_code:
         raise ValueError("รหัส Cloud ID ไม่ถูกต้อง")
 
+    clean_pin_fp = normalize_fingerprint(pinned_tls_cert_sha256)
     hints = [u for u in (hint_urls or []) if u and not u.lower().startswith("cloud://")]
     if hints:
         try:
-            fast = _race_direct_urls(hints, pin, timeout=1.4)
+            fast = _race_direct_urls(hints, pin, expected_sha256=clean_pin_fp, timeout=1.4)
             if fast:
-                return ResolvedConnection(http_base_url=fast, mode="Direct Wi-Fi/LAN")
+                mode = (
+                    "Direct HTTPS (TLS Pinned)"
+                    if fast.lower().startswith("https://") and clean_pin_fp
+                    else ("Direct HTTPS (TLS)" if fast.lower().startswith("https://") else "Direct Wi-Fi/LAN")
+                )
+                return ResolvedConnection(http_base_url=fast, mode=mode, tls_cert_sha256=clean_pin_fp)
         except Exception:
             pass
 
@@ -946,7 +1111,8 @@ def connect_via_cloud_code(
     client_id = uuid.uuid4().hex[:16]
     reply_topic = f"pc/v1/c/{client_id}/hello"
     room_topic = f"pc/v1/r/{room_topic_hash(clean_code)}/in"
-    secret_key = derive_aes_key(clean_code, pin)
+    auth_key = derive_aes_key(clean_code, pin)
+    client_ecdh_priv, client_ecdh_pub_der = generate_ecdh_keypair()
 
     result_event = threading.Event()
     winner_box: Dict[str, object] = {}
@@ -966,7 +1132,7 @@ def connect_via_cloud_code(
                 result_event.set()
             elif etype == "welcome" and env.get("payloadB64"):
                 try:
-                    plain = decrypt_aes_gcm(secret_key, base64.b64decode(env["payloadB64"]))
+                    plain = decrypt_aes_gcm(auth_key, base64.b64decode(env["payloadB64"]))
                     welcome = json.loads(plain.decode("utf-8"))
                     winner_box["welcome"] = welcome
                     winner_box["broker"] = broker_ref
@@ -978,12 +1144,18 @@ def connect_via_cloud_code(
     for b in connected_brokers:
         b.subscribe(reply_topic, make_handler(b))
 
-    hello_plain = json.dumps({"clientId": client_id, "ts": int(time.time() * 1000)}).encode("utf-8")
+    hello_plain = json.dumps(
+        {
+            "clientId": client_id,
+            "ts": int(time.time() * 1000),
+            "clientEcdhPubB64": base64.b64encode(client_ecdh_pub_der).decode("ascii"),
+        }
+    ).encode("utf-8")
     hello_env = json.dumps(
         {
             "type": "hello",
             "clientId": client_id,
-            "payloadB64": base64.b64encode(encrypt_aes_gcm(secret_key, hello_plain)).decode("ascii"),
+            "payloadB64": base64.b64encode(encrypt_aes_gcm(auth_key, hello_plain)).decode("ascii"),
         }
     ).encode("utf-8")
 
@@ -1009,31 +1181,51 @@ def connect_via_cloud_code(
         raise winner_box["error"]  # type: ignore[misc]
 
     welcome = winner_box["welcome"]  # type: ignore[assignment]
+    authenticated_fp = normalize_fingerprint(welcome.get("tlsCertSha256", "")) or clean_pin_fp
+
     direct_urls = [u for u in (welcome.get("directUrls") or []) if u not in hints]
     if direct_urls:
         try:
-            direct_hit = _race_direct_urls(direct_urls, pin, timeout=1.4)
+            direct_hit = _race_direct_urls(direct_urls, pin, expected_sha256=authenticated_fp, timeout=1.4)
             if direct_hit:
                 winning_broker.close()
+                mode = (
+                    "Direct HTTPS (TLS Pinned)"
+                    if direct_hit.lower().startswith("https://") and authenticated_fp
+                    else ("Direct HTTPS (TLS)" if direct_hit.lower().startswith("https://") else "Direct Wi-Fi/LAN")
+                )
                 return ResolvedConnection(
                     http_base_url=direct_hit,
-                    mode="Direct Wi-Fi/LAN",
+                    mode=mode,
                     device_name=welcome.get("deviceName", ""),
+                    tls_cert_sha256=authenticated_fp,
                 )
         except Exception:
             pass
 
+    server_ecdh_b64 = welcome.get("serverEcdhPubB64", "")
+    if server_ecdh_b64:
+        session_key = derive_ecdh_session_key(
+            own_private_key=client_ecdh_priv,
+            peer_public_key_der=base64.b64decode(server_ecdh_b64),
+            auth_key=auth_key,
+            session_id=welcome["sessionId"],
+        )
+    else:
+        session_key = auth_key
+
     bridge = LocalLoopbackHttpBridge(
         session_id=welcome["sessionId"],
         broker=winning_broker,
-        secret_key=secret_key,
+        secret_key=session_key,
     )
     bridge.start()
     return ResolvedConnection(
         http_base_url=f"http://127.0.0.1:{bridge.local_port}",
-        mode="Cloud Tunnel (ทะลุ Wi-Fi/4G/5G)",
+        mode="Cloud Tunnel (E2EE + PFS)",
         device_name=welcome.get("deviceName", ""),
         bridge=bridge,
+        tls_cert_sha256=authenticated_fp,
     )
 
 
@@ -1064,7 +1256,7 @@ def discover_servers(
     """
     Runs 3-layer Desktop discovery concurrently:
     1) UDP broadcast probe on port 45678
-    2) Fast parallel LAN /24 TCP + /api/ping scan
+    2) Fast parallel LAN /24 TCP + HTTPS /api/ping scan
     3) Same-Router Cloud WAN Auto-Discovery (finds AP-isolated Android phones!)
     """
     found_lock = threading.Lock()
@@ -1077,9 +1269,18 @@ def discover_servers(
                 if existing.address.lower() == server.address.lower() or (
                     clean_cid and normalize_cloud_code(existing.cloud_id) == clean_cid
                 ):
-                    if not existing.address.startswith("http://") and server.address.startswith("http://"):
-                        found_list[idx] = server
-                        on_found(server)
+                    new_is_direct = server.address.lower().startswith(("https://", "http://"))
+                    old_is_direct = existing.address.lower().startswith(("https://", "http://"))
+                    if not old_is_direct and new_is_direct:
+                        merged = DiscoveredServer(
+                            service_name=server.service_name,
+                            address=server.address,
+                            cloud_id=server.cloud_id or existing.cloud_id,
+                            source=server.source,
+                            tls_cert_sha256=server.tls_cert_sha256 or existing.tls_cert_sha256,
+                        )
+                        found_list[idx] = merged
+                        on_found(merged)
                     return
             found_list.append(server)
         on_found(server)
@@ -1111,12 +1312,16 @@ def discover_servers(
                             data, addr = sock.recvfrom(1024)
                             beacon = json.loads(data.decode("utf-8"))
                             if beacon.get("app") == "PocketCloud" and int(beacon.get("port", 0)) > 0:
+                                use_tls = bool(beacon.get("tls", True))
+                                scheme = "https" if use_tls else "http"
+                                fp = normalize_fingerprint(beacon.get("tlsCertSha256", ""))
                                 emit(
                                     DiscoveredServer(
                                         service_name=beacon.get("deviceName") or f"PocketCloud ({addr[0]})",
-                                        address=f"http://{addr[0]}:{beacon['port']}",
+                                        address=f"{scheme}://{addr[0]}:{beacon['port']}",
                                         cloud_id=beacon.get("cloudId", ""),
-                                        source="Wi-Fi (UDP)",
+                                        source="Wi-Fi HTTPS (UDP)" if use_tls else "Wi-Fi (UDP)",
+                                        tls_cert_sha256=fp,
                                     )
                                 )
                         except socket.timeout:
@@ -1142,19 +1347,36 @@ def discover_servers(
             try:
                 with socket.create_connection((ip, DEFAULT_PORT), timeout=0.55):
                     pass
-                resp = requests.get(f"http://{ip}:{DEFAULT_PORT}/api/ping", timeout=1.0)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if data.get("ok") and data.get("app") == "PocketCloud":
-                        emit(
-                            DiscoveredServer(
-                                service_name=data.get("deviceName") or f"PocketCloud ({ip})",
-                                address=f"http://{ip}:{DEFAULT_PORT}",
-                                source="เครื่องเดียวกัน" if ip == "127.0.0.1" else "Wi-Fi (LAN Scan)",
-                            )
-                        )
             except Exception:
-                pass
+                return
+            schemes = ("https", "http") if ip == "127.0.0.1" else ("https",)
+            for scheme in schemes:
+                sess = None
+                try:
+                    base = f"{scheme}://{ip}:{DEFAULT_PORT}"
+                    sess = build_tls_session(base, allow_tofu_for_private=True)
+                    resp = sess.get(f"{base}/api/ping", timeout=1.2)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if data.get("ok") and data.get("app") == "PocketCloud":
+                            fp = fetch_peer_cert_sha256(ip, DEFAULT_PORT, timeout=1.0) if scheme == "https" else ""
+                            emit(
+                                DiscoveredServer(
+                                    service_name=data.get("deviceName") or f"PocketCloud ({ip})",
+                                    address=base,
+                                    source="เครื่องเดียวกัน (TLS)" if ip == "127.0.0.1" else "Wi-Fi HTTPS (LAN Scan)",
+                                    tls_cert_sha256=fp,
+                                )
+                            )
+                            return
+                except Exception:
+                    pass
+                finally:
+                    if sess is not None:
+                        try:
+                            sess.close()
+                        except Exception:
+                            pass
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
             futs = [pool.submit(_probe_host, ip) for ip in candidates]

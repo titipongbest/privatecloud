@@ -160,7 +160,11 @@ class MainActivity : ComponentActivity() {
                                     rawInput = server.address,
                                     rawPin = state.pinInput,
                                     explicitCloudId = server.cloudId,
-                                    hintUrl = server.address.takeIf { it.startsWith("http://", ignoreCase = true) }.orEmpty()
+                                    hintUrl = server.address.takeIf {
+                                        it.startsWith("https://", ignoreCase = true) ||
+                                            it.startsWith("http://", ignoreCase = true)
+                                    }.orEmpty(),
+                                    explicitTlsCertSha256 = server.tlsCertSha256
                                 )
                             }
                         },
@@ -171,7 +175,8 @@ class MainActivity : ComponentActivity() {
                                 rawInput = saved.address,
                                 rawPin = saved.pin,
                                 explicitCloudId = saved.cloudId,
-                                hintUrl = saved.address.takeIf { it.startsWith("http", ignoreCase = true) }.orEmpty()
+                                hintUrl = saved.address.takeIf { it.startsWith("http", ignoreCase = true) }.orEmpty(),
+                                explicitTlsCertSha256 = saved.tlsCertSha256
                             )
                         },
                         onRescan = { viewModel.rescanNetwork() },

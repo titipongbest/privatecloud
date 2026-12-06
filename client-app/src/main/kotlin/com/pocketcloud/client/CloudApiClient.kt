@@ -47,29 +47,46 @@ class CloudApiClient(
     baseUrl: String,
     private val accessPin: String,
     context: Context? = null,
-    connectTimeoutSec: Long = 10L
+    connectTimeoutSec: Long = 10L,
+    expectedTlsCertSha256: String = ""
 ) {
     val normalizedBaseUrl: String = normalizeBaseUrl(baseUrl)
+    val expectedCertSha256: String = com.pocketcloud.shared.TlsCertManager.normalizeFingerprint(expectedTlsCertSha256)
 
-    private val okHttp: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
-        .dispatcher(
-            Dispatcher().apply {
-                maxRequests = 16
-                maxRequestsPerHost = 6
-            }
+    @Volatile
+    var observedCertSha256: String = this.expectedCertSha256
+        private set
+
+    private val okHttp: OkHttpClient = run {
+        val host = runCatching { java.net.URI(normalizedBaseUrl).host.orEmpty() }.getOrDefault("")
+        val allowTofu = com.pocketcloud.shared.TlsCertManager.isPrivateOrLocalHost(host)
+        val tlsConfig = com.pocketcloud.shared.TlsCertManager.createClientTlsConfig(
+            expectedSha256 = expectedCertSha256,
+            allowTofuForPrivateHost = allowTofu,
+            onObservedFingerprint = { fp -> observedCertSha256 = fp }
         )
-        .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
-        .proxySelector(LanNetworkRouter.directLanProxySelector)
-        .apply {
-            if (context != null) {
-                socketFactory(LanNetworkRouter.createSocketFactory(context))
-                dns(LanNetworkRouter.createWifiAwareDns(context))
+        OkHttpClient.Builder()
+            .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 16
+                    maxRequestsPerHost = 6
+                }
+            )
+            .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+            .proxySelector(LanNetworkRouter.directLanProxySelector)
+            .sslSocketFactory(tlsConfig.sslSocketFactory, tlsConfig.trustManager)
+            .hostnameVerifier(tlsConfig.hostnameVerifier)
+            .apply {
+                if (context != null) {
+                    socketFactory(LanNetworkRouter.createSocketFactory(context))
+                    dns(LanNetworkRouter.createWifiAwareDns(context))
+                }
             }
-        }
-        .build()
+            .build()
+    }
 
     private suspend fun executeCancellable(client: OkHttpClient, req: Request): Response =
         suspendCancellableCoroutine { cont ->
@@ -96,15 +113,14 @@ class CloudApiClient(
             if (!trimmed.startsWith("http://", ignoreCase = true) &&
                 !trimmed.startsWith("https://", ignoreCase = true)
             ) {
-                trimmed = "http://$trimmed"
+                trimmed = "https://$trimmed"
             }
-            // If user typed a bare IPv4 like "192.168.1.42" or "http://192.168.1.42" without :port or /path,
-            // append default PocketCloud port 8080 so it doesn't hit port 80 Connection Refused!
-            if (trimmed.startsWith("http://", ignoreCase = true)) {
-                val hostPart = trimmed.substring(7)
-                if (!hostPart.contains('/') && !hostPart.contains(':') && LanSubnetUtils.parseIpv4ToInt(hostPart) != null) {
-                    return "http://$hostPart:${CloudProtocol.DEFAULT_PORT}"
-                }
+            // If user typed a bare IPv4 like "192.168.1.42" without :port or /path,
+            // append default PocketCloud port 8080 so it doesn't hit port 443/80 Connection Refused!
+            val scheme = if (trimmed.startsWith("https://", ignoreCase = true)) "https" else "http"
+            val hostPart = trimmed.substring(scheme.length + 3)
+            if (!hostPart.contains('/') && !hostPart.contains(':') && LanSubnetUtils.parseIpv4ToInt(hostPart) != null) {
+                return "$scheme://$hostPart:${CloudProtocol.DEFAULT_PORT}"
             }
             return trimmed
         }
@@ -148,6 +164,7 @@ class CloudApiClient(
             401 -> "รหัส PIN ไม่ถูกต้อง"
             403 -> "เซิร์ฟเวอร์ไม่อนุญาตให้แก้ไขไฟล์ (โหมดอ่านอย่างเดียว)"
             404 -> "ไม่พบไฟล์หรือโฟลเดอร์"
+            429 -> "ใส่รหัส PIN ผิดหลายครั้งเกินไป กรุณารอ 60 วินาทีแล้วลองใหม่"
             502, 503, 504 -> "เซิร์ฟเวอร์ปลายทางออฟไลน์หรือไม่ตอบสนอง"
             else -> "เกิดข้อผิดพลาดจากเซิร์ฟเวอร์ (HTTP $code)"
         }

@@ -39,7 +39,8 @@ data class CloudServerConfig(
     val deviceName: String,
     val accessPin: String,
     val allowWrite: Boolean,
-    val startedAt: Long = System.currentTimeMillis()
+    val startedAt: Long = System.currentTimeMillis(),
+    val tlsCertSha256: String = ""
 )
 
 class CloudRequestHandler(
@@ -103,6 +104,58 @@ class CloudRequestHandler(
         return sorted
     }
 
+    private data class FailureTracker(
+        var failCount: Int = 0,
+        var windowStartMs: Long = 0L,
+        var lockedUntilMs: Long = 0L
+    )
+
+    private val authFailures = java.util.concurrent.ConcurrentHashMap<String, FailureTracker>()
+    private val maxAuthFailures = 5
+    private val authLockoutMs = 60_000L
+
+    private fun normalizeClientKey(remoteAddress: String): String {
+        val raw = remoteAddress.trim().ifBlank { "unknown" }
+        // Strip ephemeral port if formatted as /ip:port or ip:port
+        return raw.removePrefix("/").substringBeforeLast(':').ifBlank { raw }
+    }
+
+    private fun remainingLockoutSec(clientKey: String): Long {
+        val tracker = authFailures[clientKey] ?: return 0L
+        val now = System.currentTimeMillis()
+        synchronized(tracker) {
+            return if (tracker.lockedUntilMs > now) {
+                ((tracker.lockedUntilMs - now) + 999L) / 1000L
+            } else {
+                0L
+            }
+        }
+    }
+
+    private fun recordAuthFailure(clientKey: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (authFailures.size > 512) {
+            authFailures.entries.removeIf { now - it.value.windowStartMs > authLockoutMs * 2 }
+        }
+        val tracker = authFailures.computeIfAbsent(clientKey) { FailureTracker(0, now, 0L) }
+        synchronized(tracker) {
+            if (now - tracker.windowStartMs > authLockoutMs) {
+                tracker.failCount = 0
+                tracker.windowStartMs = now
+            }
+            tracker.failCount++
+            if (tracker.failCount >= maxAuthFailures) {
+                tracker.lockedUntilMs = now + authLockoutMs
+                return true
+            }
+            return false
+        }
+    }
+
+    private fun clearAuthFailures(clientKey: String) {
+        authFailures.remove(clientKey)
+    }
+
     fun handle(request: CloudHttpRequest): CloudHttpResponse {
         val rawMethod = request.method.uppercase()
         val isHead = rawMethod == "HEAD"
@@ -122,14 +175,29 @@ class CloudRequestHandler(
                 return jsonResponse(200, "OK", CloudProtocol.json.encodeToString(payload))
             }
 
+            val clientKey = normalizeClientKey(request.remoteAddress)
+            val lockSec = remainingLockoutSec(clientKey)
+            if (lockSec > 0L) {
+                return jsonResponse(
+                    429,
+                    "Too Many Requests",
+                    CloudProtocol.json.encodeToString(
+                        ApiMessage(false, "ใส่รหัส PIN ผิดหลายครั้งเกินไป กรุณารอ $lockSec วินาทีแล้วลองใหม่")
+                    )
+                )
+            }
+
             if (!isAuthorized(request, queryParams, config.accessPin)) {
-                onLog("ปฏิเสธการเชื่อมต่อ (PIN ไม่ถูกต้อง) จาก ${request.remoteAddress.ifBlank { "client" }}")
+                val justLocked = recordAuthFailure(clientKey)
+                val suffix = if (justLocked) " (ล็อกชั่วคราว 60 วินาทีเพื่อป้องกันการสุ่มรหัส)" else ""
+                onLog("ปฏิเสธการเชื่อมต่อ (PIN ไม่ถูกต้อง) จาก $clientKey$suffix")
                 return jsonResponse(
                     401,
                     "Unauthorized",
                     CloudProtocol.json.encodeToString(ApiMessage(false, "รหัส PIN ไม่ถูกต้อง"))
                 )
             }
+            clearAuthFailures(clientKey)
 
             val storage = storageProvider()
             if (storage == null) {
@@ -146,7 +214,8 @@ class CloudRequestHandler(
                         deviceName = config.deviceName,
                         rootFolderName = storage.getRootName(),
                         allowWrite = config.allowWrite,
-                        startedAt = config.startedAt
+                        startedAt = config.startedAt,
+                        tlsCertSha256 = config.tlsCertSha256
                     )
                     onLog("เชื่อมต่อสำเร็จ: ${request.remoteAddress.ifBlank { "client" }}")
                     jsonResponse(200, "OK", CloudProtocol.json.encodeToString(info))
@@ -501,13 +570,14 @@ class CloudRequestHandler(
         val rawHeader = request.header(CloudProtocol.HEADER_TOKEN)?.trim()
         val decodedHeader = rawHeader?.let { CloudProtocol.urlDecode(it) }
         val tokenQuery = queryParams["token"]?.trim()
-        return rawHeader == expectedPin || decodedHeader == expectedPin || tokenQuery == expectedPin
+        return CloudCrypto.constantTimeEquals(rawHeader, expectedPin) ||
+            CloudCrypto.constantTimeEquals(decodedHeader, expectedPin) ||
+            CloudCrypto.constantTimeEquals(tokenQuery, expectedPin)
     }
 
     private fun baseHeaders(): MutableMap<String, String> = linkedMapOf(
-        "Access-Control-Allow-Origin" to "*",
-        "Access-Control-Allow-Headers" to "${CloudProtocol.HEADER_TOKEN}, Content-Type, Range",
-        "Access-Control-Allow-Methods" to "GET, HEAD, POST, PUT, DELETE, OPTIONS"
+        "X-Content-Type-Options" to "nosniff",
+        "Referrer-Policy" to "no-referrer"
     )
 
     private fun jsonResponse(
@@ -527,11 +597,21 @@ class CloudRequestHandler(
                     statusText,
                     "application/json; charset=utf-8",
                     compressed,
-                    extraHeaders = mapOf("Content-Encoding" to "gzip", "Vary" to "Accept-Encoding")
+                    extraHeaders = mapOf(
+                        "Content-Encoding" to "gzip",
+                        "Vary" to "Accept-Encoding",
+                        "Cache-Control" to "no-store"
+                    )
                 )
             }
         }
-        return bytesResponse(status, statusText, "application/json; charset=utf-8", rawBytes)
+        return bytesResponse(
+            status,
+            statusText,
+            "application/json; charset=utf-8",
+            rawBytes,
+            extraHeaders = mapOf("Cache-Control" to "no-store")
+        )
     }
 
     private fun bytesResponse(

@@ -238,21 +238,25 @@ object CloudSessionPool {
                     cloudCode = cloudId,
                     pin = server.pin,
                     hintUrls = listOfNotNull(directHint.takeIf { it.isNotBlank() }),
-                    directUrlTester = { candidateUrl, candidatePin ->
+                    pinnedTlsCertSha256 = server.tlsCertSha256,
+                    directUrlTesterWithPin = { candidateUrl, candidatePin, certFp ->
                         val probe = CloudApiClient(
                             baseUrl = candidateUrl,
                             accessPin = candidatePin,
                             context = appContext,
-                            connectTimeoutSec = 2L
+                            connectTimeoutSec = 2L,
+                            expectedTlsCertSha256 = certFp
                         )
                         probe.getServerInfo()
                         true
                     }
                 )
+                val effectiveFp = resolved.tlsCertSha256.ifBlank { server.tlsCertSha256 }
                 val client = CloudApiClient(
                     baseUrl = resolved.httpBaseUrl,
                     accessPin = server.pin,
-                    context = appContext
+                    context = appContext,
+                    expectedTlsCertSha256 = if (resolved.bridge == null) effectiveFp else ""
                 )
                 val info = try {
                     client.getServerInfo()
@@ -264,7 +268,8 @@ object CloudSessionPool {
                     rootId = rootId,
                     server = server.copy(
                         deviceName = info.deviceName.ifBlank { server.deviceName },
-                        rootFolderName = info.rootFolderName.ifBlank { server.rootFolderName }
+                        rootFolderName = info.rootFolderName.ifBlank { server.rootFolderName },
+                        tlsCertSha256 = effectiveFp.ifBlank { info.tlsCertSha256 }
                     ),
                     client = client,
                     serverInfo = info,
@@ -276,11 +281,12 @@ object CloudSessionPool {
                 val client = CloudApiClient(
                     baseUrl = server.address,
                     accessPin = server.pin,
-                    context = appContext
+                    context = appContext,
+                    expectedTlsCertSha256 = server.tlsCertSha256
                 )
                 val info = client.getServerInfo()
                 val mode = if (client.normalizedBaseUrl.startsWith("https://", ignoreCase = true)) {
-                    "Relay HTTPS"
+                    "Direct HTTPS (TLS Pinned)"
                 } else {
                     "Direct Wi-Fi/LAN"
                 }
@@ -288,7 +294,8 @@ object CloudSessionPool {
                     rootId = rootId,
                     server = server.copy(
                         deviceName = info.deviceName.ifBlank { server.deviceName },
-                        rootFolderName = info.rootFolderName.ifBlank { server.rootFolderName }
+                        rootFolderName = info.rootFolderName.ifBlank { server.rootFolderName },
+                        tlsCertSha256 = server.tlsCertSha256.ifBlank { info.tlsCertSha256 }.ifBlank { client.observedCertSha256 }
                     ),
                     client = client,
                     serverInfo = info,

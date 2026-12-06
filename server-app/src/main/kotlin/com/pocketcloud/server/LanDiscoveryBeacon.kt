@@ -33,7 +33,7 @@ class LanDiscoveryBeacon(
     private var listenSocket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
-    fun start(deviceName: String, httpPort: Int, cloudCode: String = "") {
+    fun start(deviceName: String, httpPort: Int, cloudCode: String = "", tlsCertSha256: String = "") {
         stop()
         val beaconScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = beaconScope
@@ -51,7 +51,9 @@ class LanDiscoveryBeacon(
                 DiscoveryBeacon(
                     deviceName = deviceName,
                     port = httpPort,
-                    cloudId = cloudCode
+                    cloudId = cloudCode,
+                    tls = true,
+                    tlsCertSha256 = tlsCertSha256
                 )
             )
             .toByteArray(StandardCharsets.UTF_8)

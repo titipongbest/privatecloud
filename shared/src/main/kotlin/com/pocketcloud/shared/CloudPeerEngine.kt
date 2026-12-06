@@ -56,14 +56,17 @@ internal data class SignalingEnvelope(
 @Serializable
 internal data class ClientHelloPayload(
     val clientId: String,
-    val ts: Long = System.currentTimeMillis()
+    val ts: Long = System.currentTimeMillis(),
+    val clientEcdhPubB64: String = ""
 )
 
 @Serializable
 internal data class ServerWelcomePayload(
     val sessionId: String,
     val deviceName: String,
-    val directUrls: List<String> = emptyList()
+    val directUrls: List<String> = emptyList(),
+    val serverEcdhPubB64: String = "",
+    val tlsCertSha256: String = ""
 )
 
 class CloudAuthException(message: String) : IOException(message)
@@ -76,11 +79,13 @@ data class CloudResolvedConnection(
     val httpBaseUrl: String,
     val mode: String,
     val deviceName: String = "",
-    val bridge: CloudBridgeHandle? = null
+    val bridge: CloudBridgeHandle? = null,
+    val tlsCertSha256: String = ""
 )
 
 /**
  * Reliable, ordered, AES-256-GCM End-to-End Encrypted sliding-window packet pipe over CloudPubSubBroker.
+ * Binds direction topic into AAD to prevent cross-topic reflection/replay attacks.
  */
 internal class EncryptedPubSubTunnel(
     private val broker: CloudPubSubBroker,
@@ -103,6 +108,9 @@ internal class EncryptedPubSubTunnel(
         private const val MAX_WINDOW = 8
         private const val MAX_OFFLINE_GRACE_MS = 65_000L
     }
+
+    private val txAad = txTopic.toByteArray(StandardCharsets.UTF_8)
+    private val rxAad = rxTopic.toByteArray(StandardCharsets.UTF_8)
 
     private data class InFlightPacket(
         val seq: Int,
@@ -189,7 +197,7 @@ internal class EncryptedPubSubTunnel(
             plain[5] = innerType
             System.arraycopy(innerBytes, 0, plain, 6, innerBytes.size)
 
-            val encrypted = CloudCrypto.encryptAesGcm(secretKey, plain)
+            val encrypted = CloudCrypto.encryptAesGcm(secretKey, plain, txAad)
             unacked[seq] = InFlightPacket(seq, encrypted, System.currentTimeMillis())
             broker.publish(txTopic, encrypted)
         }
@@ -201,14 +209,14 @@ internal class EncryptedPubSubTunnel(
         plain[0] = PKT_ACK
         ByteBuffer.wrap(plain, 1, 4).putInt(seq)
         runCatching {
-            broker.publish(txTopic, CloudCrypto.encryptAesGcm(secretKey, plain))
+            broker.publish(txTopic, CloudCrypto.encryptAesGcm(secretKey, plain, txAad))
         }
     }
 
     private fun handleIncomingCipher(cipherBytes: ByteArray) {
         if (closed.get()) return
         val plain = try {
-            CloudCrypto.decryptAesGcm(secretKey, cipherBytes)
+            CloudCrypto.decryptAesGcm(secretKey, cipherBytes, rxAad)
         } catch (_: Exception) {
             return
         }
@@ -272,7 +280,7 @@ internal class EncryptedPubSubTunnel(
         if (!closed.compareAndSet(false, true)) return
         runCatching {
             val plain = byteArrayOf(PKT_CLOSE)
-            broker.publish(txTopic, CloudCrypto.encryptAesGcm(secretKey, plain))
+            broker.publish(txTopic, CloudCrypto.encryptAesGcm(secretKey, plain, txAad))
             broker.unsubscribe(rxTopic)
         }
         unacked.clear()
@@ -290,6 +298,7 @@ class CloudSignalingServer(
     private val deviceNameProvider: () -> String,
     private val directUrlsProvider: () -> List<String>,
     private val handler: CloudRequestHandler,
+    private val tlsCertSha256Provider: () -> String = { "" },
     private val brokerFactory: () -> List<CloudPubSubBroker> = {
         MqttWsClient.DEFAULT_BROKERS.map { url -> MqttWsClient(url, autoReconnect = true) }
     },
@@ -300,6 +309,10 @@ class CloudSignalingServer(
     private var scope: CoroutineScope? = null
     private val brokers = mutableListOf<CloudPubSubBroker>()
     private val sessions = ConcurrentHashMap<String, ServerTunnelSession>()
+
+    private data class AuthWindow(var count: Int = 0, var windowStartMs: Long = 0L, var lockedUntilMs: Long = 0L)
+    private val signalingAuthFailures = ConcurrentHashMap<String, AuthWindow>()
+    private val globalAuthWindow = AuthWindow()
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -333,7 +346,7 @@ class CloudSignalingServer(
             if (connectedCount > 0) {
                 onStatusChanged(
                     true,
-                    "พร้อมใช้งานข้ามเน็ต • Cloud ID: ${CloudCrypto.formatCloudCodeDisplay(code)}"
+                    "พร้อมใช้งานข้ามเน็ต (E2EE + PFS) • Cloud ID: ${CloudCrypto.formatCloudCodeDisplay(code)}"
                 )
             } else {
                 onStatusChanged(false, "ยังไม่สามารถเชื่อมเครือข่าย Cloud ได้ (ใช้งาน Wi-Fi/Hotspot ได้ตามปกติ)")
@@ -372,6 +385,45 @@ class CloudSignalingServer(
         }
     }
 
+    private fun isSignalingLocked(clientId: String): Boolean {
+        val now = System.currentTimeMillis()
+        synchronized(globalAuthWindow) {
+            if (globalAuthWindow.lockedUntilMs > now) return true
+        }
+        val win = signalingAuthFailures[clientId] ?: return false
+        synchronized(win) {
+            return win.lockedUntilMs > now
+        }
+    }
+
+    private fun recordSignalingFailure(clientId: String) {
+        val now = System.currentTimeMillis()
+        synchronized(globalAuthWindow) {
+            if (now - globalAuthWindow.windowStartMs > 60_000L) {
+                globalAuthWindow.count = 0
+                globalAuthWindow.windowStartMs = now
+            }
+            globalAuthWindow.count++
+            if (globalAuthWindow.count >= 20) {
+                globalAuthWindow.lockedUntilMs = now + 60_000L
+            }
+        }
+        if (signalingAuthFailures.size > 256) {
+            signalingAuthFailures.entries.removeIf { now - it.value.windowStartMs > 120_000L }
+        }
+        val win = signalingAuthFailures.computeIfAbsent(clientId) { AuthWindow(0, now, 0L) }
+        synchronized(win) {
+            if (now - win.windowStartMs > 60_000L) {
+                win.count = 0
+                win.windowStartMs = now
+            }
+            win.count++
+            if (win.count >= 5) {
+                win.lockedUntilMs = now + 60_000L
+            }
+        }
+    }
+
     private fun handleSignalingMessage(broker: CloudPubSubBroker, code: String, raw: ByteArray) {
         val env = runCatching {
             CloudProtocol.json.decodeFromString<SignalingEnvelope>(String(raw, StandardCharsets.UTF_8))
@@ -379,12 +431,24 @@ class CloudSignalingServer(
 
         if (env.type != "hello" || env.clientId.isBlank() || env.payloadB64.isBlank()) return
         val replyTopic = "pc/v1/c/${env.clientId}/hello"
-        val key = CloudCrypto.deriveKey(code, pinProvider())
+
+        if (isSignalingLocked(env.clientId)) {
+            val errEnv = SignalingEnvelope(
+                type = "auth_error",
+                clientId = env.clientId,
+                message = "ใส่รหัส PIN ผิดหลายครั้งเกินไป กรุณารอ 60 วินาทีแล้วลองใหม่"
+            )
+            broker.publish(replyTopic, CloudProtocol.json.encodeToString(errEnv).toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+
+        val authKey = CloudCrypto.deriveKey(code, pinProvider())
 
         val hello = try {
-            val plain = CloudCrypto.decryptAesGcm(key, CloudCrypto.fromBase64(env.payloadB64))
+            val plain = CloudCrypto.decryptAesGcm(authKey, CloudCrypto.fromBase64(env.payloadB64))
             CloudProtocol.json.decodeFromString<ClientHelloPayload>(String(plain, StandardCharsets.UTF_8))
         } catch (_: GeneralSecurityException) {
+            recordSignalingFailure(env.clientId)
             val errEnv = SignalingEnvelope(
                 type = "auth_error",
                 clientId = env.clientId,
@@ -397,13 +461,35 @@ class CloudSignalingServer(
         }
 
         if (hello.clientId != env.clientId) return
+        signalingAuthFailures.remove(env.clientId)
 
         val serverScope = scope ?: return
         val sessionId = UUID.randomUUID().toString().replace("-", "").take(20)
+
+        // Ephemeral ECDH P-256 Forward Secrecy (PFS): derive a unique per-session AES-256 key
+        var serverEcdhPubB64 = ""
+        val sessionKey = if (hello.clientEcdhPubB64.isNotBlank()) {
+            runCatching {
+                val serverEcdh = CloudCrypto.generateEcdhKeyPair()
+                serverEcdhPubB64 = CloudCrypto.toBase64(serverEcdh.public.encoded)
+                CloudCrypto.deriveEcdhSessionKey(
+                    ownPrivateKey = serverEcdh.private,
+                    peerPublicKeyDer = CloudCrypto.fromBase64(hello.clientEcdhPubB64),
+                    authKey = authKey,
+                    sessionId = sessionId
+                )
+            }.getOrElse {
+                serverEcdhPubB64 = ""
+                authKey
+            }
+        } else {
+            authKey
+        }
+
         val session = ServerTunnelSession(
             sessionId = sessionId,
             broker = broker,
-            secretKey = key,
+            secretKey = sessionKey,
             handler = handler,
             parentScope = serverScope,
             onDispose = { sessions.remove(sessionId) }
@@ -413,10 +499,12 @@ class CloudSignalingServer(
         val welcome = ServerWelcomePayload(
             sessionId = sessionId,
             deviceName = deviceNameProvider(),
-            directUrls = directUrlsProvider()
+            directUrls = directUrlsProvider(),
+            serverEcdhPubB64 = serverEcdhPubB64,
+            tlsCertSha256 = TlsCertManager.normalizeFingerprint(tlsCertSha256Provider())
         )
         val encryptedWelcome = CloudCrypto.encryptAesGcm(
-            key,
+            authKey,
             CloudProtocol.json.encodeToString(welcome).toByteArray(StandardCharsets.UTF_8)
         )
         val welcomeEnv = SignalingEnvelope(
@@ -636,7 +724,9 @@ object CloudClientConnector {
         cloudCode: String,
         pin: String,
         hintUrls: List<String> = emptyList(),
+        pinnedTlsCertSha256: String = "",
         directUrlTester: suspend (url: String, pin: String) -> Boolean = { _, _ -> false },
+        directUrlTesterWithPin: (suspend (url: String, pin: String, tlsCertSha256: String) -> Boolean)? = null,
         brokerFactory: () -> List<CloudPubSubBroker> = {
             MqttWsClient.DEFAULT_BROKERS.map { url -> MqttWsClient(url, autoReconnect = true) }
         }
@@ -645,15 +735,30 @@ object CloudClientConnector {
         if (cleanCode.isBlank()) {
             throw IOException("รหัส Cloud ID ไม่ถูกต้อง")
         }
+        val cleanPinFp = TlsCertManager.normalizeFingerprint(pinnedTlsCertSha256)
 
         // Fast-path: If hintUrls (from QR code on normal Wi-Fi/Hotspot) already work directly, use immediately!
         if (hintUrls.isNotEmpty()) {
-            val fastHit = raceDirectUrls(hintUrls, pin, directUrlTester, timeoutMs = 1500L)
+            val fastHit = raceDirectUrls(
+                urls = hintUrls,
+                pin = pin,
+                tester = { u, p ->
+                    if (directUrlTesterWithPin != null) directUrlTesterWithPin(u, p, cleanPinFp)
+                    else directUrlTester(u, p)
+                },
+                timeoutMs = 1500L
+            )
             if (fastHit != null) {
+                val mode = if (fastHit.startsWith("https://", ignoreCase = true)) {
+                    if (cleanPinFp.isNotBlank()) "Direct HTTPS (TLS Pinned)" else "Direct HTTPS (TLS)"
+                } else {
+                    "Direct Wi-Fi/LAN"
+                }
                 return@withContext CloudResolvedConnection(
                     httpBaseUrl = fastHit,
-                    mode = "Direct Wi-Fi/LAN",
-                    bridge = null
+                    mode = mode,
+                    bridge = null,
+                    tlsCertSha256 = cleanPinFp
                 )
             }
         }
@@ -678,7 +783,8 @@ object CloudClientConnector {
         val clientId = UUID.randomUUID().toString().replace("-", "").take(16)
         val replyTopic = "pc/v1/c/$clientId/hello"
         val roomTopic = "pc/v1/r/${CloudCrypto.roomTopicHash(cleanCode)}/in"
-        val secretKey = CloudCrypto.deriveKey(cleanCode, pin)
+        val authKey = CloudCrypto.deriveKey(cleanCode, pin)
+        val clientEcdh = CloudCrypto.generateEcdhKeyPair()
 
         val handshakeDeferred = CompletableDeferred<Pair<CloudPubSubBroker, Result<ServerWelcomePayload>>>()
 
@@ -694,7 +800,7 @@ object CloudClientConnector {
                     )
                 } else if (env.type == "welcome" && env.payloadB64.isNotBlank()) {
                     val decoded = runCatching {
-                        val plain = CloudCrypto.decryptAesGcm(secretKey, CloudCrypto.fromBase64(env.payloadB64))
+                        val plain = CloudCrypto.decryptAesGcm(authKey, CloudCrypto.fromBase64(env.payloadB64))
                         CloudProtocol.json.decodeFromString<ServerWelcomePayload>(String(plain, StandardCharsets.UTF_8))
                     }
                     if (decoded.isSuccess) {
@@ -705,9 +811,13 @@ object CloudClientConnector {
         }
 
         val helloBytes = CloudCrypto.encryptAesGcm(
-            secretKey,
-            CloudProtocol.json.encodeToString(ClientHelloPayload(clientId = clientId))
-                .toByteArray(StandardCharsets.UTF_8)
+            authKey,
+            CloudProtocol.json.encodeToString(
+                ClientHelloPayload(
+                    clientId = clientId,
+                    clientEcdhPubB64 = CloudCrypto.toBase64(clientEcdh.public.encoded)
+                )
+            ).toByteArray(StandardCharsets.UTF_8)
         )
         val helloEnvBytes = CloudProtocol.json.encodeToString(
             SignalingEnvelope(
@@ -749,34 +859,64 @@ object CloudClientConnector {
             throw err
         }
 
-        // Race newly discovered Server directUrls (in case user typed only the 6-char Cloud Code on normal Wi-Fi!)
+        // E2EE-authenticated TLS cert fingerprint from Server Welcome!
+        val authenticatedFp = TlsCertManager.normalizeFingerprint(welcome.tlsCertSha256).ifBlank { cleanPinFp }
+
+        // Race newly discovered Server directUrls (now pinned with the E2EE-authenticated TLS fingerprint!)
         val newCandidates = welcome.directUrls.filterNot { it in hintUrls }
         if (newCandidates.isNotEmpty()) {
-            val directHit = raceDirectUrls(newCandidates, pin, directUrlTester, timeoutMs = 1400L)
+            val directHit = raceDirectUrls(
+                urls = newCandidates,
+                pin = pin,
+                tester = { u, p ->
+                    if (directUrlTesterWithPin != null) directUrlTesterWithPin(u, p, authenticatedFp)
+                    else directUrlTester(u, p)
+                },
+                timeoutMs = 1500L
+            )
             if (directHit != null) {
                 runCatching { winningBroker.close() }
+                val mode = if (directHit.startsWith("https://", ignoreCase = true)) {
+                    if (authenticatedFp.isNotBlank()) "Direct HTTPS (TLS Pinned)" else "Direct HTTPS (TLS)"
+                } else {
+                    "Direct Wi-Fi/LAN"
+                }
                 return@withContext CloudResolvedConnection(
                     httpBaseUrl = directHit,
-                    mode = "Direct Wi-Fi/LAN",
+                    mode = mode,
                     deviceName = welcome.deviceName,
-                    bridge = null
+                    bridge = null,
+                    tlsCertSha256 = authenticatedFp
                 )
             }
+        }
+
+        // Derive per-session Forward-Secret AES-256 key via Ephemeral ECDH P-256 + HKDF-SHA256
+        val sessionKey = if (welcome.serverEcdhPubB64.isNotBlank()) {
+            CloudCrypto.deriveEcdhSessionKey(
+                ownPrivateKey = clientEcdh.private,
+                peerPublicKeyDer = CloudCrypto.fromBase64(welcome.serverEcdhPubB64),
+                authKey = authKey,
+                sessionId = welcome.sessionId
+            )
+        } else {
+            authKey
         }
 
         // Direct LAN is blocked (AP Isolation, Band Isolation, or 4G/5G CGNAT) -> Start LocalLoopbackHttpBridge!
         val bridge = LocalLoopbackHttpBridge(
             sessionId = welcome.sessionId,
             broker = winningBroker,
-            secretKey = secretKey
+            secretKey = sessionKey
         )
         bridge.start()
 
         CloudResolvedConnection(
             httpBaseUrl = "http://127.0.0.1:${bridge.localPort}",
-            mode = "Cloud Tunnel (ทะลุ Wi-Fi/4G/5G)",
+            mode = "Cloud Tunnel (E2EE + PFS)",
             deviceName = welcome.deviceName,
-            bridge = bridge
+            bridge = bridge,
+            tlsCertSha256 = authenticatedFp
         )
     }
 

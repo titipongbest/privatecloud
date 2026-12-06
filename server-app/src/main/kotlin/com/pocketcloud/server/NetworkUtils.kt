@@ -151,7 +151,7 @@ object NetworkUtils {
     fun getCandidateDirectUrls(context: Context? = null, port: Int): List<String> {
         val urls = linkedSetOf<String>()
         for (ip in getLocalIpAddresses(context)) {
-            urls.add("http://$ip:$port")
+            urls.add("https://$ip:$port")
         }
         // Include Global Unicast IPv6 addresses for direct 5G / IPv6 Fiber reachability when unfirewalled
         runCatching {
@@ -169,7 +169,7 @@ object NetworkUtils {
                         if (!rawHost.startsWith("fc", ignoreCase = true) &&
                             !rawHost.startsWith("fd", ignoreCase = true)
                         ) {
-                            urls.add("http://[$rawHost]:$port")
+                            urls.add("https://[$rawHost]:$port")
                         }
                     }
                 }

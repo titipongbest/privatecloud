@@ -15,9 +15,11 @@ from pocketcloud_protocol import (
     HEADER_TOKEN,
     decrypt_aes_gcm,
     derive_aes_key,
+    derive_ecdh_session_key,
     encrypt_aes_gcm,
     format_cloud_code_display,
     format_file_size,
+    generate_ecdh_keypair,
     is_likely_cloud_code,
     normalize_base_url,
     normalize_cloud_code,
@@ -151,24 +153,36 @@ class PocketCloudPythonClientTest(unittest.TestCase):
         self.assertEqual(normalize_cloud_code("cloud://k7m-9p2"), "K7M9P2")
         self.assertEqual(format_cloud_code_display("k7m9p2"), "K7M-9P2")
         self.assertTrue(is_likely_cloud_code("K7M-9P2"))
-        self.assertFalse(is_likely_cloud_code("http://192.168.1.42:8080"))
-        self.assertEqual(normalize_base_url("192.168.1.42"), "http://192.168.1.42:8080")
+        self.assertFalse(is_likely_cloud_code("https://192.168.1.42:8080"))
+        self.assertEqual(normalize_base_url("192.168.1.42"), "https://192.168.1.42:8080")
         self.assertEqual(format_file_size(1536), "1.5 KB")
         self.assertEqual(len(room_topic_hash("K7M9P2")), 32)
         self.assertEqual(len(wan_topic_hash("203.0.113.5")), 24)
 
-        key = derive_aes_key("K7M-9P2", "758687")
+        key = derive_aes_key("K7M-9P2", "75868712")
         self.assertEqual(len(key), 32)
         payload = b"Thai UTF-8 \xe0\xb8\x97\xe0\xb8\x94\xe0\xb8\xaa\xe0\xb8\xad\xe0\xb8\x9a AES-256-GCM"
-        enc = encrypt_aes_gcm(key, payload)
-        self.assertEqual(decrypt_aes_gcm(key, enc), payload)
+        enc = encrypt_aes_gcm(key, payload, b"pc/v1/s/abc/c2s")
+        self.assertEqual(decrypt_aes_gcm(key, enc, b"pc/v1/s/abc/c2s"), payload)
+        with self.assertRaises(Exception):
+            decrypt_aes_gcm(key, enc, b"pc/v1/s/abc/s2c")
 
-        link = "pocketcloud://connect?url=http%3A%2F%2F192.168.1.50%3A8080&pin=758687&name=Pixel&cid=7P43ZD"
+        # Ephemeral ECDH P-256 + HKDF-SHA256 PFS agreement
+        c_priv, c_pub = generate_ecdh_keypair()
+        s_priv, s_pub = generate_ecdh_keypair()
+        k_client = derive_ecdh_session_key(c_priv, s_pub, key, "sess-1")
+        k_server = derive_ecdh_session_key(s_priv, c_pub, key, "sess-1")
+        self.assertEqual(k_client, k_server)
+        self.assertNotEqual(k_client, derive_ecdh_session_key(c_priv, s_pub, key, "sess-2"))
+
+        fp = "a1" * 32
+        link = f"pocketcloud://connect?url=https%3A%2F%2F192.168.1.50%3A8080&pin=75868712&name=Pixel&cid=7P43ZD&fp={fp}"
         parsed = parse_connection_link(link)
         self.assertIsNotNone(parsed)
-        self.assertEqual(parsed.url, "http://192.168.1.50:8080")
-        self.assertEqual(parsed.pin, "758687")
+        self.assertEqual(parsed.url, "https://192.168.1.50:8080")
+        self.assertEqual(parsed.pin, "75868712")
         self.assertEqual(parsed.cloud_id, "7P43ZD")
+        self.assertEqual(parsed.tls_cert_sha256, fp)
 
     def test_api_client_full_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,6 +225,70 @@ class PocketCloudPythonClientTest(unittest.TestCase):
                 client.delete_item("Docs/_upload_src.bin")
                 self.assertEqual(len(client.list_files("Docs")), 0)
                 client.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_https_certificate_pinning_and_mitm_rejection(self):
+        import datetime
+        import hashlib
+        import ssl
+        import requests
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key = ec.generate_private_key(ec.SECP256R1())
+            subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "PocketCloud Test")])
+            now = datetime.datetime.now(datetime.timezone.utc)
+            cert = (
+                x509.CertificateBuilder()
+                .subject_name(subject)
+                .issuer_name(issuer)
+                .public_key(key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=30))
+                .sign(key, hashes.SHA256())
+            )
+            cert_der = cert.public_bytes(serialization.Encoding.DER)
+            cert_fp = hashlib.sha256(cert_der).hexdigest().lower()
+
+            cert_path = os.path.join(tmp, "cert.pem")
+            key_path = os.path.join(tmp, "key.pem")
+            with open(cert_path, "wb") as f:
+                f.write(cert.public_bytes(serialization.Encoding.PEM))
+            with open(key_path, "wb") as f:
+                f.write(
+                    key.private_bytes(
+                        serialization.Encoding.PEM,
+                        serialization.PrivateFormat.PKCS8,
+                        serialization.NoEncryption(),
+                    )
+                )
+
+            _MockPocketCloudHandler.root_dir = tmp
+            httpd = socketserver.TCPServer(("127.0.0.1", 0), _MockPocketCloudHandler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Exact SHA-256 pin succeeds
+                pinned = CloudApiClient(f"https://127.0.0.1:{port}", "654321", expected_tls_cert_sha256=cert_fp)
+                info = pinned.get_server_info()
+                self.assertEqual(info.device_name, "PyTestHost")
+                pinned.close()
+
+                # 2. Wrong SHA-256 pin (simulated MITM) MUST fail with SSLError
+                mitm = CloudApiClient(f"https://127.0.0.1:{port}", "654321", expected_tls_cert_sha256="0" * 64)
+                with self.assertRaises(requests.exceptions.SSLError):
+                    mitm.get_server_info()
+                mitm.close()
             finally:
                 httpd.shutdown()
                 httpd.server_close()
