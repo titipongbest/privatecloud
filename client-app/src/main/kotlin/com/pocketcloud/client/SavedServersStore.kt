@@ -41,9 +41,14 @@ class SavedServersStore(context: Context) {
     }
 
     fun remove(address: String): List<SavedServer> {
-        val updated = loadAll().filterNot { it.address.equals(address, ignoreCase = true) }
+        val current = loadAll()
+        val removed = current.filter { it.address.equals(address, ignoreCase = true) }
+        val updated = current.filterNot { it.address.equals(address, ignoreCase = true) }
         prefs.edit().putString(key, CloudProtocol.json.encodeToString(updated)).apply()
-        CloudSessionPool.notifyRootsChanged(appContext)
+        for (s in removed) {
+            CloudSessionPool.unmountRoot(appContext, CloudSessionPool.rootIdFor(s))
+        }
+        if (removed.isEmpty()) CloudSessionPool.notifyRootsChanged(appContext)
         return updated
     }
 }

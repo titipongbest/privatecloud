@@ -854,7 +854,15 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         autoReconnectLoopJob?.cancel()
         loadDirJob?.cancel()
         previewJob?.cancel()
-        closeBridgeQuietly()
+        val bridge = activeTunnelBridge
+        val spec = activeConnectionSpec
+        CloudSessionPool.disconnectUiSession(
+            context = appContext,
+            server = spec?.let { SavedServer(it.displayAddress, it.pin, "", "", it.cloudId) },
+            bridge = bridge
+        )
+        runCatching { bridge?.close() }
+        activeTunnelBridge = null
         activeConnectionSpec = null
         activeApiClient = null
         _state.update {

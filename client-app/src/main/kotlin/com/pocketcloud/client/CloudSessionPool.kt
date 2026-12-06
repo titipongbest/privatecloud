@@ -38,8 +38,37 @@ object CloudSessionPool {
             get() = bridge == null || bridge.isAlive
     }
 
+    private const val PREFS_NAME = "pocketcloud_client_prefs"
+    private const val KEY_MOUNTED_ROOTS = "mounted_saf_roots_v1"
+
     private val sessions = ConcurrentHashMap<String, ActiveSession>()
     private val rootMutexes = ConcurrentHashMap<String, Mutex>()
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getMountedRootIds(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_MOUNTED_ROOTS, emptySet())?.toSet() ?: emptySet()
+
+    private fun setMountedRootIds(context: Context, ids: Set<String>) {
+        prefs(context).edit().putStringSet(KEY_MOUNTED_ROOTS, ids.toSet()).commit()
+    }
+
+    fun markRootMounted(context: Context, rootId: String, exclusive: Boolean = false) {
+        val next = if (exclusive) setOf(rootId) else (getMountedRootIds(context) + rootId)
+        setMountedRootIds(context, next)
+        notifyRootsChanged(context)
+    }
+
+    fun unmountRoot(context: Context, rootId: String) {
+        val prev = sessions.remove(rootId)
+        if (prev != null && prev.ownedByPool) {
+            runCatching { prev.bridge?.close() }
+        }
+        val next = getMountedRootIds(context) - rootId
+        setMountedRootIds(context, next)
+        notifyRootsChanged(context)
+    }
 
     fun rootIdFor(server: SavedServer): String {
         val normalizedCloudId = CloudCrypto.normalizeCloudCode(server.cloudId)
@@ -63,6 +92,17 @@ object CloudSessionPool {
         bridge: CloudBridgeHandle?
     ) {
         val rootId = rootIdFor(server)
+        // ปิด/ถอดคลาวด์เก่าที่ไม่ได้เชื่อมต่อแล้ว เพื่อให้แอป Files ของระบบแสดงเฉพาะคลาวด์ที่กำลังเชื่อมต่ออยู่
+        val iter = sessions.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key != rootId) {
+                if (entry.value.ownedByPool) {
+                    runCatching { entry.value.bridge?.close() }
+                }
+                iter.remove()
+            }
+        }
         val prev = sessions.put(
             rootId,
             ActiveSession(
@@ -78,6 +118,7 @@ object CloudSessionPool {
         if (prev != null && prev.ownedByPool && prev.bridge !== bridge) {
             runCatching { prev.bridge?.close() }
         }
+        setMountedRootIds(context, setOf(rootId))
         notifyRootsChanged(context)
     }
 
@@ -93,6 +134,29 @@ object CloudSessionPool {
         }
     }
 
+    /** เรียกเมื่อผู้ใช้กดตัดการเชื่อมต่อ – ปิด session และนำคลาวด์ออกจากแอป Files ของระบบทันที */
+    fun disconnectUiSession(context: Context, server: SavedServer?, bridge: CloudBridgeHandle?) {
+        if (server != null) {
+            val rootId = rootIdFor(server)
+            val existing = sessions.remove(rootId)
+            if (existing != null && existing.ownedByPool && existing.bridge !== bridge) {
+                runCatching { existing.bridge?.close() }
+            }
+            setMountedRootIds(context, getMountedRootIds(context) - rootId)
+        } else {
+            val iter = sessions.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (entry.value.ownedByPool && entry.value.bridge !== bridge) {
+                    runCatching { entry.value.bridge?.close() }
+                }
+                iter.remove()
+            }
+            setMountedRootIds(context, emptySet())
+        }
+        notifyRootsChanged(context)
+    }
+
     fun getCachedSession(rootId: String): ActiveSession? = sessions[rootId]
 
     fun findServerByRootId(context: Context, rootId: String): SavedServer? {
@@ -101,14 +165,19 @@ object CloudSessionPool {
     }
 
     fun listAllRootServers(context: Context): List<SavedServer> {
-        val saved = SavedServersStore(context).loadAll()
+        val mounted = getMountedRootIds(context)
+        if (mounted.isEmpty()) return emptyList()
         val byRoot = LinkedHashMap<String, SavedServer>()
-        for (s in saved) {
-            byRoot[rootIdFor(s)] = s
-        }
         for ((rootId, active) in sessions) {
-            if (!byRoot.containsKey(rootId)) {
+            if (rootId in mounted) {
                 byRoot[rootId] = active.server
+            }
+        }
+        val saved = SavedServersStore(context).loadAll()
+        for (s in saved) {
+            val id = rootIdFor(s)
+            if (id in mounted && !byRoot.containsKey(id)) {
+                byRoot[id] = s
             }
         }
         return byRoot.values.toList()

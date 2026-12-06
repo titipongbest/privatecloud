@@ -337,7 +337,20 @@ class ClientEmulatorInstrumentedTest {
             val expectedRootId = CloudSessionPool.rootIdFor(savedServer)
             val rootDocId = PocketCloudDocumentsProvider.encodeDocId(expectedRootId, "")
 
-            // 1. queryRoots exposes our saved PocketCloud server
+            // 0. Disconnected saved server must NOT appear in system Files queryRoots
+            CloudSessionPool.unmountRoot(context, expectedRootId)
+            provider.queryRoots(null).use { cursor ->
+                val idIdx = cursor.getColumnIndex(android.provider.DocumentsContract.Root.COLUMN_ROOT_ID)
+                while (cursor.moveToNext()) {
+                    assertTrue(
+                        "Disconnected server must not appear in queryRoots",
+                        cursor.getString(idIdx) != expectedRootId
+                    )
+                }
+            }
+
+            // 1. Connected/mounted server appears in queryRoots
+            CloudSessionPool.markRootMounted(context, expectedRootId, exclusive = true)
             provider.queryRoots(null).use { cursor ->
                 var foundRoot = false
                 val idIdx = cursor.getColumnIndex(android.provider.DocumentsContract.Root.COLUMN_ROOT_ID)
