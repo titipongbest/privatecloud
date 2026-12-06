@@ -427,4 +427,66 @@ class ClientEmulatorInstrumentedTest {
             rootDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun unifiedFileCacheSharesBetweenClientAndSafAndRespectsSizeLimit() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        CloudFileCacheManager.clearAllCaches(context)
+        try {
+            // 1. Configure 2 MB cache limit and verify persistence
+            CloudFileCacheManager.setMaxCacheMb(context, 2)
+            assertEquals(2, CloudFileCacheManager.getMaxCacheMb(context))
+            assertTrue(CloudFileCacheManager.isEnabled(context))
+
+            val rootId = "cid_TESTCACHE"
+            val sampleBytes = ByteArray(256 * 1024) { (it % 251).toByte() }
+            val lm = 1_700_000_000_000L
+
+            // 2. Store complete file (simulating Client preview / Open With) -> lookup hits identically
+            val cached = CloudFileCacheManager.putCompleteBytes(
+                context = context,
+                rootId = rootId,
+                relativePath = "Movies/demo.mp4",
+                fileName = "demo.mp4",
+                fileSize = sampleBytes.size.toLong(),
+                lastModified = lm,
+                bytes = sampleBytes
+            )
+            assertNotNull(cached)
+            val hitExact = CloudFileCacheManager.getCompleteFile(context, rootId, "Movies/demo.mp4", sampleBytes.size.toLong(), lm)
+            assertNotNull("Exact key lookup must hit cached file", hitExact)
+            assertEquals(sampleBytes.size.toLong(), hitExact!!.length())
+
+            // Cold SAF lookup without lastModified (lastModified = 0L) must STILL hit the exact same file!
+            val hitColdSaf = CloudFileCacheManager.getCompleteFile(context, rootId, "Movies/demo.mp4", sampleBytes.size.toLong(), 0L)
+            assertNotNull("Cold SAF lookup without lastModified must hit cached file", hitColdSaf)
+
+            // 3. Block cache (512 KB aligned chunks shared by BestSpace/SAF and Media3 ExoPlayer)
+            val blockKey = CloudFileCacheManager.buildKeyHash(rootId, "Videos/big.mkv", 2_000_000L, lm)
+            val block0 = ByteArray(512 * 1024) { ((it * 3) % 256).toByte() }
+            CloudFileCacheManager.writeBlock(context, blockKey, rootId, "Videos/big.mkv", 2_000_000L, 0L, block0)
+            val readBack = CloudFileCacheManager.readBlock(context, blockKey, 0L)
+            assertNotNull(readBack)
+            assertEquals(block0.size, readBack!!.size)
+
+            // 4. Shrinking cache limit to 1 MB must evict older entries below limit
+            val block1 = ByteArray(512 * 1024) { ((it * 5) % 256).toByte() }
+            val block2 = ByteArray(512 * 1024) { ((it * 7) % 256).toByte() }
+            CloudFileCacheManager.writeBlock(context, blockKey, rootId, "Videos/big.mkv", 2_000_000L, 1L, block1)
+            CloudFileCacheManager.writeBlock(context, blockKey, rootId, "Videos/big.mkv", 2_000_000L, 2L, block2)
+            CloudFileCacheManager.setMaxCacheMb(context, 1)
+            val statsAfterTrim = CloudFileCacheManager.getStats(context)
+            assertTrue(
+                "Cache usage (${statsAfterTrim.usedFileCacheBytes}) must be trimmed to <= 1 MB",
+                statsAfterTrim.usedFileCacheBytes <= 1024L * 1024L
+            )
+
+            // 5. Setting limit to 0 MB disables and clears cache immediately
+            CloudFileCacheManager.setMaxCacheMb(context, 0)
+            assertEquals(0L, CloudFileCacheManager.getStats(context).usedFileCacheBytes)
+        } finally {
+            CloudFileCacheManager.setMaxCacheMb(context, CloudFileCacheManager.DEFAULT_MAX_CACHE_MB)
+            CloudFileCacheManager.clearAllCaches(context)
+        }
+    }
 }

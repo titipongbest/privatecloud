@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.WifiOff
@@ -146,6 +147,7 @@ fun FileBrowserScreen(
     onUploadClick: () -> Unit,
     onUploadFolderClick: () -> Unit = {},
     onCreateFolder: (String) -> Unit,
+    onOpenCacheSettings: () -> Unit = {},
     onDisconnect: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -312,6 +314,9 @@ fun FileBrowserScreen(
                         }
                         IconButton(onClick = onRefresh) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "รีเฟรช")
+                        }
+                        IconButton(onClick = onOpenCacheSettings) {
+                            Icon(Icons.Rounded.Storage, contentDescription = "ตั้งค่าแคชไฟล์")
                         }
                         IconButton(onClick = onDisconnect) {
                             Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = "ตัดการเชื่อมต่อ")

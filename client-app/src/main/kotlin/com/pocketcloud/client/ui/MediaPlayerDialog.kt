@@ -77,6 +77,7 @@ fun MediaPlayerDialog(
     streamUrl: String,
     okHttpClient: OkHttpClient,
     authHeaders: Map<String, String>,
+    cacheRootId: String = "",
     retryNonce: Int = 0,
     isReconnecting: Boolean = false,
     onRetry: () -> Unit = {},
@@ -95,9 +96,21 @@ fun MediaPlayerDialog(
     var isBuffering by remember(streamUrl, retryNonce) { mutableStateOf(true) }
     var playbackError by remember(streamUrl, retryNonce) { mutableStateOf<String?>(null) }
 
-    val exoPlayer = remember(streamUrl, retryNonce, okHttpClient) {
-        val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
-            .setDefaultRequestProperties(authHeaders)
+    val exoPlayer = remember(streamUrl, retryNonce, okHttpClient, cacheRootId) {
+        val dataSourceFactory = if (cacheRootId.isNotBlank()) {
+            com.pocketcloud.client.CloudCachedMediaDataSource.Factory(
+                context = context,
+                okHttpClient = okHttpClient,
+                authHeaders = authHeaders,
+                rootId = cacheRootId,
+                relativePath = item.path,
+                knownFileSize = item.size,
+                lastModified = item.lastModified
+            )
+        } else {
+            OkHttpDataSource.Factory(okHttpClient)
+                .setDefaultRequestProperties(authHeaders)
+        }
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
         ExoPlayer.Builder(context)

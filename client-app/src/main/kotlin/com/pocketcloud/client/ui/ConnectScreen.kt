@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -81,7 +82,8 @@ fun ConnectScreen(
     onSelectDiscovered: (DiscoveredServer) -> Unit,
     onSelectSaved: (SavedServer) -> Unit,
     onRescan: () -> Unit,
-    onRemoveSaved: (String) -> Unit
+    onRemoveSaved: (String) -> Unit,
+    onOpenCacheSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
 
@@ -95,6 +97,14 @@ fun ConnectScreen(
                             "เข้าถึงไฟล์จากมือถือ Server ได้ทั้ง Wi-Fi และ 4G/5G",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onOpenCacheSettings) {
+                        Icon(
+                            Icons.Rounded.Storage,
+                            contentDescription = "ตั้งค่าแคชไฟล์"
                         )
                     }
                 },

@@ -402,13 +402,12 @@ class CloudApiClient(
             }
         }
 
-    suspend fun fetchImagePreview(relativePath: String): Bitmap? = withContext(Dispatchers.IO) {
-        // Request server-downsampled 1440px JPEG preview first (prevents OOM & fast over Cloud Tunnel!).
-        // Propagates network/503 errors so ClientViewModel can automatically reconnect & retry!
-        val fastPreview = fetchThumbnail(relativePath, maxDim = 1440)
-        if (fastPreview != null) return@withContext fastPreview
-
-        // Fallback (only if server returned 404/415 for thumbnail): download and decode with safe inSampleSize <= 1920px
+    suspend fun fetchImagePreviewBytes(relativePath: String): Pair<ByteArray, Boolean>? = withContext(Dispatchers.IO) {
+        // Request server-downsampled 1440px JPEG preview first (fast over Wi-Fi & 4G/5G Tunnel).
+        val thumbBytes = fetchThumbnailBytes(relativePath, maxDim = 1440)
+        if (thumbBytes != null && thumbBytes.isNotEmpty()) {
+            return@withContext thumbBytes to false
+        }
         val encoded = CloudProtocol.urlEncode(relativePath)
         val req = requestBuilder("/api/download?path=$encoded").get().build()
         okHttp.newCall(req).execute().use { resp ->
@@ -416,16 +415,38 @@ class CloudApiClient(
                 throw parseError(resp.code, resp.body?.string())
             }
             val bytes = resp.body?.bytes() ?: return@use null
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@use null
-            var sampleSize = 1
-            while (bounds.outWidth / sampleSize > 1920 || bounds.outHeight / sampleSize > 1920) {
-                sampleSize *= 2
-            }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            bytes to true
         }
+    }
+
+    suspend fun fetchImagePreview(relativePath: String): Bitmap? = withContext(Dispatchers.IO) {
+        val pair = fetchImagePreviewBytes(relativePath) ?: return@withContext null
+        decodeSampledBitmap(pair.first, maxDim = 1920)
+    }
+
+    fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int = 1920): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    fun decodeSampledBitmapFromFile(file: File, maxDim: Int = 1920): Bitmap? {
+        if (!file.isFile || file.length() <= 0L) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return BitmapFactory.decodeFile(file.absolutePath, opts)
     }
 
     suspend fun downloadToCache(

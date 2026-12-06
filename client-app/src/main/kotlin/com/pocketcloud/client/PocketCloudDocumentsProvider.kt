@@ -398,6 +398,7 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         }
 
         invalidateMeta(documentId)
+        CloudFileCacheManager.invalidatePath(ctx, rootId, relPath)
         notifyChildrenChanged(rootId, parentPathOf(relPath))
     }
 
@@ -427,6 +428,7 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         }
 
         invalidateMeta(documentId)
+        CloudFileCacheManager.invalidatePath(ctx, rootId, relPath)
         putMeta(rootId, renamed, allowWrite)
         notifyChildrenChanged(rootId, parentPathOf(relPath))
         return encodeDocId(rootId, renamed.path)
@@ -442,6 +444,14 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         if (relPath.isBlank()) throw FileNotFoundException("Root has no thumbnail")
 
         val maxDim = sizeHint?.let { maxOf(it.x, it.y) }?.coerceIn(160, 512) ?: 256
+        val thumbDir = File(ctx.cacheDir, "saf_thumbs").apply { mkdirs() }
+        val metaLm = getMeta(documentId)?.item?.lastModified ?: 0L
+        val thumbFile = File(thumbDir, "thumb_${Math.abs(documentId.hashCode())}_${metaLm}_$maxDim.jpg")
+        if (thumbFile.isFile && thumbFile.length() > 0L) {
+            val pfd = ParcelFileDescriptor.open(thumbFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            return AssetFileDescriptor(pfd, 0L, AssetFileDescriptor.UNKNOWN_LENGTH)
+        }
+
         val jpegBytes = try {
             runBlocking(Dispatchers.IO) {
                 CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
@@ -456,9 +466,7 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
             throw FileNotFoundException("Cancelled")
         }
 
-        val thumbDir = File(ctx.cacheDir, "saf_thumbs").apply { mkdirs() }
-        trimDirectoryIfNeeded(thumbDir, maxFiles = 60)
-        val thumbFile = File(thumbDir, "thumb_${Math.abs(documentId.hashCode())}_$maxDim.jpg")
+        trimDirectoryIfNeeded(thumbDir, maxFiles = 200)
         thumbFile.writeBytes(jpegBytes)
         val pfd = ParcelFileDescriptor.open(thumbFile, ParcelFileDescriptor.MODE_READ_ONLY)
         return AssetFileDescriptor(pfd, 0L, AssetFileDescriptor.UNKNOWN_LENGTH)
@@ -492,7 +500,9 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         relPath: String,
         documentId: String
     ): ParcelFileDescriptor {
-        val cachedSize = getMeta(documentId)?.item?.size?.takeIf { it > 0L }
+        val cachedItem = getMeta(documentId)?.item
+        val cachedSize = cachedItem?.size?.takeIf { it > 0L }
+        val lastModified = cachedItem?.lastModified ?: 0L
         val resolvedSize = cachedSize ?: try {
             runBlocking(Dispatchers.IO) {
                 CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
@@ -503,8 +513,22 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
             throw FileNotFoundException("เปิดอ่านไฟล์ไม่สำเร็จ: ${e.message}")
         }
 
+        // Fast-path 1: whole file already cached in unified CloudFileCacheManager -> direct local FD (0ms, zero network!)
+        if (resolvedSize > 0L && CloudFileCacheManager.isEnabled(ctx)) {
+            val cachedFile = CloudFileCacheManager.getCompleteFile(
+                context = ctx,
+                rootId = rootId,
+                relativePath = relPath,
+                fileSize = resolvedSize,
+                lastModified = lastModified
+            )
+            if (cachedFile != null) {
+                return ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+        }
+
         val storageManager = ctx.getSystemService(Context.STORAGE_SERVICE) as StorageManager
-        val callback = CloudRangeProxyCallback(ctx, rootId, relPath, resolvedSize)
+        val callback = CloudRangeProxyCallback(ctx, rootId, relPath, resolvedSize, lastModified)
         return storageManager.openProxyFileDescriptor(
             ParcelFileDescriptor.MODE_READ_ONLY,
             callback,
@@ -548,6 +572,7 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
                         runBlocking(Dispatchers.IO) {
                             CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
                                 val uploaded = session.client.uploadFile(parentPath, fileName, mime, stagingFile)
+                                CloudFileCacheManager.invalidatePath(ctx, rootId, relPath)
                                 putMeta(rootId, uploaded, session.serverInfo.allowWrite)
                             }
                         }
@@ -610,18 +635,27 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
     }
 
     /**
-     * Random-access streaming ProxyFileDescriptorCallback backed by HTTP 206 Range requests
-     * with a 256 KB read-ahead cache so Android Files / Gallery / Video apps read smoothly
-     * without downloading gigabyte files upfront.
+     * Random-access streaming ProxyFileDescriptorCallback backed by:
+     *  1) 512 KB in-memory active block window
+     *  2) Unified CloudFileCacheManager 512 KB aligned disk block cache (shared with PocketCloud Client!)
+     *  3) HTTP 206 Range requests on cache miss (persisting fetched blocks to disk up to user's configured limit)
      */
     private class CloudRangeProxyCallback(
         private val ctx: Context,
         private val rootId: String,
         private val relPath: String,
-        private val fileSize: Long
+        private val fileSize: Long,
+        private val lastModified: Long
     ) : ProxyFileDescriptorCallback() {
 
-        private var cachedOffset: Long = -1L
+        private val keyHash: String = CloudFileCacheManager.resolveExistingKeyHash(
+            context = ctx,
+            rootId = rootId,
+            relativePath = relPath,
+            fileSize = fileSize,
+            lastModified = lastModified
+        )
+        private var cachedBlockIndex: Long = -1L
         private var cachedData: ByteArray = ByteArray(0)
 
         override fun onGetSize(): Long = fileSize
@@ -629,45 +663,56 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
             if (size <= 0 || offset >= fileSize) return 0
             val toRead = minOf(size.toLong(), fileSize - offset).toInt()
+            val blockSize = CloudFileCacheManager.BLOCK_SIZE_BYTES.toLong()
+            val blockIdx = offset / blockSize
+            val offsetInBlock = (offset % blockSize).toInt()
 
-            // Fast-path: serve directly from our 256 KB read-ahead window
-            if (cachedOffset >= 0L &&
-                offset >= cachedOffset &&
-                offset < cachedOffset + cachedData.size
-            ) {
-                val localStart = (offset - cachedOffset).toInt()
-                val available = cachedData.size - localStart
-                val copyLen = minOf(toRead, available)
-                System.arraycopy(cachedData, localStart, data, 0, copyLen)
-                return copyLen
-            }
-
-            // Fetch next 256 KB window (or larger if caller requested more)
-            val fetchLen = minOf(
-                maxOf(toRead, READ_AHEAD_CHUNK_BYTES).toLong(),
-                fileSize - offset
-            ).toInt()
-
-            val fetched = try {
-                runBlocking(Dispatchers.IO) {
-                    CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
-                        session.client.readRange(relPath, offset, fetchLen)
+            // Fast-path 1: RAM active 512 KB block
+            val blockData = if (cachedBlockIndex == blockIdx && cachedData.isNotEmpty()) {
+                cachedData
+            } else {
+                // Fast-path 2: Unified disk block cache (hits blocks from previous BestSpace OR Client opens!)
+                val diskBlock = CloudFileCacheManager.readBlock(ctx, keyHash, blockIdx)
+                val resolved = if (diskBlock != null) {
+                    diskBlock
+                } else {
+                    val blockStart = blockIdx * blockSize
+                    val fetchLen = minOf(blockSize, fileSize - blockStart).toInt()
+                    val fetched = try {
+                        runBlocking(Dispatchers.IO) {
+                            CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                                session.client.readRange(relPath, blockStart, fetchLen)
+                            }
+                        }
+                    } catch (_: Exception) {
+                        throw ErrnoException("onRead", OsConstants.EIO)
                     }
+                    if (fetched.isNotEmpty()) {
+                        CloudFileCacheManager.writeBlock(
+                            context = ctx,
+                            keyHash = keyHash,
+                            rootId = rootId,
+                            relativePath = relPath,
+                            fileSize = fileSize,
+                            blockIndex = blockIdx,
+                            data = fetched
+                        )
+                    }
+                    fetched
                 }
-            } catch (_: Exception) {
-                throw ErrnoException("onRead", OsConstants.EIO)
+                cachedBlockIndex = blockIdx
+                cachedData = resolved
+                resolved
             }
 
-            if (fetched.isEmpty()) return 0
-            cachedOffset = offset
-            cachedData = fetched
-            val copyLen = minOf(toRead, fetched.size)
-            System.arraycopy(fetched, 0, data, 0, copyLen)
+            if (offsetInBlock >= blockData.size) return 0
+            val copyLen = minOf(toRead, blockData.size - offsetInBlock)
+            System.arraycopy(blockData, offsetInBlock, data, 0, copyLen)
             return copyLen
         }
 
         override fun onRelease() {
-            cachedOffset = -1L
+            cachedBlockIndex = -1L
             cachedData = ByteArray(0)
         }
     }

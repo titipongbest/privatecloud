@@ -76,7 +76,8 @@ data class ClientUiState(
     val streamingItem: CloudItem? = null,
     val streamingUrl: String = "",
     val streamRetryNonce: Int = 0,
-    val thumbnailEpoch: Int = 0
+    val thumbnailEpoch: Int = 0,
+    val cacheStats: CloudCacheStats = CloudCacheStats()
 )
 
 class ClientViewModel(application: Application) : AndroidViewModel(application) {
@@ -148,6 +149,66 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         }
         registerNetworkMonitor()
         discoveryManager.startDiscovery()
+        refreshCacheStats()
+    }
+
+    fun activeRootId(): String {
+        val spec = activeConnectionSpec ?: return ""
+        return CloudSessionPool.rootIdFor(
+            SavedServer(
+                address = spec.displayAddress,
+                pin = spec.pin,
+                deviceName = "",
+                rootFolderName = "",
+                cloudId = spec.cloudId
+            )
+        )
+    }
+
+    fun refreshCacheStats() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val stats = CloudFileCacheManager.getStats(appContext)
+            _state.update { it.copy(cacheStats = stats) }
+        }
+    }
+
+    fun setMaxFileCacheMb(mb: Int, onToast: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            CloudFileCacheManager.setMaxCacheMb(appContext, mb)
+            val stats = CloudFileCacheManager.getStats(appContext)
+            _state.update { it.copy(cacheStats = stats) }
+            val label = if (stats.maxFileCacheMb == 0) {
+                "ปิดการเก็บแคชไฟล์แล้ว"
+            } else {
+                "ตั้งขนาดแคชไฟล์สูงสุดเป็น ${CloudProtocol.formatFileSize(stats.maxFileCacheBytes)} แล้ว"
+            }
+            withContext(Dispatchers.Main) { onToast(label) }
+        }
+    }
+
+    fun clearFileCache(onToast: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            CloudFileCacheManager.clearFileCache(appContext)
+            val stats = CloudFileCacheManager.getStats(appContext)
+            _state.update { it.copy(cacheStats = stats) }
+            withContext(Dispatchers.Main) { onToast("ล้างแคชไฟล์ที่เปิดแล้วเรียบร้อย") }
+        }
+    }
+
+    fun clearAllCaches(onToast: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            CloudFileCacheManager.clearAllCaches(appContext)
+            thumbnailMemoryCache.evictAll()
+            dirCache.clear()
+            val stats = CloudFileCacheManager.getStats(appContext)
+            _state.update {
+                it.copy(
+                    cacheStats = stats,
+                    thumbnailEpoch = it.thumbnailEpoch + 1
+                )
+            }
+            withContext(Dispatchers.Main) { onToast("ล้างแคชทั้งหมด (ไฟล์ + รูปย่อ + โฟลเดอร์) เรียบร้อย") }
+        }
     }
 
     /** เชื่อมต่อคลาวด์เดิมที่จำไว้อัตโนมัติตอนเปิดแอป (จะจำไว้จนกว่าผู้ใช้จะกดตัดการเชื่อมต่อเอง) */
@@ -1085,8 +1146,54 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         previewJob = viewModelScope.launch {
+            val rootId = activeRootId()
             if (isImage) {
-                runCatching { withAutoReconnect { client -> client.fetchImagePreview(item.path) } }
+                runCatching {
+                    // 1) Fast-path: check full file cache (shared with BestSpace/SAF) OR 1440px preview cache on disk
+                    if (rootId.isNotBlank() && CloudFileCacheManager.isEnabled(appContext)) {
+                        val cachedBmp = withContext(Dispatchers.IO) {
+                            val fullFile = CloudFileCacheManager.getCompleteFile(
+                                appContext,
+                                rootId,
+                                item.path,
+                                item.size,
+                                item.lastModified
+                            )
+                            val previewFile = fullFile ?: CloudFileCacheManager.getCompleteFile(
+                                appContext,
+                                rootId,
+                                "${item.path}#preview1440",
+                                0L,
+                                item.lastModified
+                            )
+                            previewFile?.let { f ->
+                                activeApiClient?.decodeSampledBitmapFromFile(f, maxDim = 1920)
+                                    ?: BitmapFactory.decodeFile(f.absolutePath)
+                            }
+                        }
+                        if (cachedBmp != null) return@runCatching cachedBmp
+                    }
+
+                    // 2) Cache miss -> fetch over network & store in unified CloudFileCacheManager
+                    withAutoReconnect { client ->
+                        val fetched = client.fetchImagePreviewBytes(item.path) ?: return@withAutoReconnect null
+                        val (bytes, isFullFile) = fetched
+                        if (rootId.isNotBlank() && CloudFileCacheManager.isEnabled(appContext)) {
+                            withContext(Dispatchers.IO) {
+                                CloudFileCacheManager.putCompleteBytes(
+                                    context = appContext,
+                                    rootId = rootId,
+                                    relativePath = if (isFullFile) item.path else "${item.path}#preview1440",
+                                    fileName = item.name,
+                                    fileSize = if (isFullFile) item.size else bytes.size.toLong(),
+                                    lastModified = item.lastModified,
+                                    bytes = bytes
+                                )
+                            }
+                        }
+                        client.decodeSampledBitmap(bytes, maxDim = 1920)
+                    }
+                }
                     .onSuccess { bmp ->
                         _state.update { state ->
                             if (state.previewItem?.path != item.path) return@update state
@@ -1111,7 +1218,52 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
             } else {
-                runCatching { withAutoReconnect { client -> client.fetchTextPreview(item.path) } }
+                runCatching {
+                    // 1) Fast-path: check cached file on disk (shared with BestSpace/SAF)
+                    if (rootId.isNotBlank() && CloudFileCacheManager.isEnabled(appContext)) {
+                        val cachedTxt = withContext(Dispatchers.IO) {
+                            val cachedFile = CloudFileCacheManager.getCompleteFile(
+                                appContext,
+                                rootId,
+                                item.path,
+                                item.size,
+                                item.lastModified
+                            ) ?: return@withContext null
+                            cachedFile.inputStream().use { input ->
+                                val maxBytes = 256 * 1024
+                                val buf = ByteArray(minOf(maxBytes.toLong(), cachedFile.length()).toInt().coerceAtLeast(1))
+                                val read = input.read(buf)
+                                if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
+                            }
+                        }
+                        if (cachedTxt != null) return@runCatching cachedTxt
+                    }
+
+                    // 2) Cache miss -> fetch text preview and cache whole file if small enough (<= 256 KB)
+                    withAutoReconnect { client ->
+                        val txt = client.fetchTextPreview(item.path)
+                        if (rootId.isNotBlank() &&
+                            CloudFileCacheManager.isEnabled(appContext) &&
+                            item.size in 1L..(256L * 1024L)
+                        ) {
+                            withContext(Dispatchers.IO) {
+                                val raw = txt.toByteArray(Charsets.UTF_8)
+                                if (raw.size.toLong() == item.size) {
+                                    CloudFileCacheManager.putCompleteBytes(
+                                        context = appContext,
+                                        rootId = rootId,
+                                        relativePath = item.path,
+                                        fileName = item.name,
+                                        fileSize = item.size,
+                                        lastModified = item.lastModified,
+                                        bytes = raw
+                                    )
+                                }
+                            }
+                        }
+                        txt
+                    }
+                }
                     .onSuccess { txt ->
                         _state.update { state ->
                             if (state.previewItem?.path != item.path) return@update state
@@ -1267,17 +1419,50 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
 
     fun downloadItemForOpenWith(item: CloudItem, onReady: (File, CloudItem) -> Unit, onError: (String) -> Unit) {
         if (!_state.value.isConnected) return
+        val rootId = activeRootId()
         viewModelScope.launch {
+            // Fast-path: instant open from unified file cache (shared with BestSpace/SAF)
+            if (rootId.isNotBlank() && CloudFileCacheManager.isEnabled(appContext)) {
+                val cachedHit = withContext(Dispatchers.IO) {
+                    CloudFileCacheManager.getCompleteFile(
+                        context = appContext,
+                        rootId = rootId,
+                        relativePath = item.path,
+                        fileSize = item.size,
+                        lastModified = item.lastModified
+                    )
+                }
+                if (cachedHit != null) {
+                    onReady(cachedHit, item)
+                    return@launch
+                }
+            }
+
             _state.update {
                 it.copy(transferProgress = TransferProgress("กำลังเตรียมเปิด ${item.name}...", 0L, item.size))
             }
             runCatching {
-                withAutoReconnect { client ->
+                val downloaded = withAutoReconnect { client ->
                     client.downloadToCache(appContext, item) { done, total ->
                         _state.update {
                             it.copy(transferProgress = TransferProgress("กำลังโหลด ${item.name}...", done, total))
                         }
                     }
+                }
+                if (rootId.isNotBlank() && CloudFileCacheManager.isEnabled(appContext)) {
+                    withContext(Dispatchers.IO) {
+                        CloudFileCacheManager.promoteCompleteFile(
+                            context = appContext,
+                            rootId = rootId,
+                            relativePath = item.path,
+                            fileName = item.name,
+                            fileSize = item.size,
+                            lastModified = item.lastModified,
+                            sourceFile = downloaded
+                        )
+                    } ?: downloaded
+                } else {
+                    downloaded
                 }
             }.onSuccess { cachedFile ->
                 _state.update { it.copy(transferProgress = null) }
@@ -1509,13 +1694,24 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteItems(items: List<CloudItem>, onToast: (String) -> Unit) {
         if (!_state.value.isConnected || items.isEmpty()) return
         val targetFolder = _state.value.currentPath
+        val rootId = activeRootId()
         viewModelScope.launch {
             var ok = 0
             var fail = 0
             var lastErr: String? = null
             for (item in items) {
                 val res = runCatching { withAutoReconnect { client -> client.deleteItem(item.path) } }
-                if (res.isSuccess) ok++ else { fail++; lastErr = res.exceptionOrNull()?.message }
+                if (res.isSuccess) {
+                    ok++
+                    if (rootId.isNotBlank()) {
+                        withContext(Dispatchers.IO) {
+                            CloudFileCacheManager.invalidatePath(appContext, rootId, item.path)
+                        }
+                    }
+                } else {
+                    fail++
+                    lastErr = res.exceptionOrNull()?.message
+                }
             }
             val msg = when {
                 items.size == 1 && ok == 1 -> "ลบ ${items.first().name} แล้ว"
@@ -1533,9 +1729,15 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         val clean = newName.trim()
         if (clean.isBlank() || clean == item.name) return
         val targetFolder = _state.value.currentPath
+        val rootId = activeRootId()
         viewModelScope.launch {
             runCatching { withAutoReconnect { client -> client.renameItem(item.path, clean) } }
                 .onSuccess { renamed ->
+                    if (rootId.isNotBlank()) {
+                        withContext(Dispatchers.IO) {
+                            CloudFileCacheManager.invalidatePath(appContext, rootId, item.path)
+                        }
+                    }
                     onToast("เปลี่ยนชื่อเป็น ${renamed.name} แล้ว")
                     invalidateDirectoryCache(targetFolder)
                     loadDirectory(targetFolder, forceRefresh = true)

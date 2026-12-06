@@ -24,6 +24,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.pocketcloud.client.ui.CacheSettingsDialog
 import com.pocketcloud.client.ui.ConnectScreen
 import com.pocketcloud.client.ui.FileBrowserScreen
 import com.pocketcloud.client.ui.FilePreviewDialog
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: ClientViewModel by viewModels()
     private var showQrDialogState by mutableStateOf(false)
+    private var showCacheDialogState by mutableStateOf(false)
     private var pendingLegacyDownloadItems: List<CloudItem>? = null
 
     private val uploadPickerLauncher = registerForActivityResult(
@@ -180,7 +182,11 @@ class MainActivity : ComponentActivity() {
                             )
                         },
                         onRescan = { viewModel.rescanNetwork() },
-                        onRemoveSaved = { addr -> viewModel.removeSavedServer(addr) }
+                        onRemoveSaved = { addr -> viewModel.removeSavedServer(addr) },
+                        onOpenCacheSettings = {
+                            viewModel.refreshCacheStats()
+                            showCacheDialogState = true
+                        }
                     )
 
                     if (showQrDialogState) {
@@ -270,6 +276,10 @@ class MainActivity : ComponentActivity() {
                                     Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
                                 }
                             },
+                            onOpenCacheSettings = {
+                                viewModel.refreshCacheStats()
+                                showCacheDialogState = true
+                            },
                             onDisconnect = { viewModel.disconnect() }
                         )
 
@@ -303,6 +313,7 @@ class MainActivity : ComponentActivity() {
                                 streamUrl = state.streamingUrl,
                                 okHttpClient = streamHttpClient,
                                 authHeaders = viewModel.getStreamAuthHeaders(),
+                                cacheRootId = viewModel.activeRootId(),
                                 retryNonce = state.streamRetryNonce,
                                 isReconnecting = state.isReconnecting,
                                 onRetry = { viewModel.retryMediaStream() },
@@ -318,6 +329,28 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+
+                if (showCacheDialogState) {
+                    CacheSettingsDialog(
+                        stats = state.cacheStats,
+                        onApplyMaxCacheMb = { mb ->
+                            viewModel.setMaxFileCacheMb(mb) { msg ->
+                                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onClearFileCache = {
+                            viewModel.clearFileCache { msg ->
+                                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onClearAllCaches = {
+                            viewModel.clearAllCaches { msg ->
+                                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onDismiss = { showCacheDialogState = false }
+                    )
                 }
             }
         }
