@@ -31,7 +31,7 @@ class SafCloudStorage(
     // don't re-scan every SAF cursor row on every thumbnail / preview request.
     private val pathCache = ConcurrentHashMap<String, CachedDoc>()
     private val cacheTtlMs = 5 * 60_000L
-    private val maxCacheEntries = 12_000
+    private val maxCacheEntries = 25_000
 
     private fun getCachedDoc(relativePath: String): ResolvedDoc? {
         val entry = pathCache[relativePath] ?: return null
@@ -231,8 +231,8 @@ class SafCloudStorage(
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED
             )
             val fastList = runCatching {
-                val items = mutableListOf<CloudItem>()
                 context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val items = ArrayList<CloudItem>(cursor.count.coerceAtLeast(16))
                     val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                     val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                     val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)

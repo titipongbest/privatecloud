@@ -3,11 +3,13 @@ package com.pocketcloud.client
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.util.LruCache
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pocketcloud.client.ui.PreviewContent
@@ -20,6 +22,7 @@ import com.pocketcloud.shared.CloudItem
 import com.pocketcloud.shared.CloudProtocol
 import com.pocketcloud.shared.ServerInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -40,6 +43,8 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 data class ClientUiState(
     val addressInput: String = "",
@@ -76,6 +81,11 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         val directUrl: String
     )
 
+    private data class CachedDirectory(
+        val items: List<CloudItem>,
+        val cachedAtMs: Long
+    )
+
     private val appContext = application.applicationContext
     private val savedStore = SavedServersStore(appContext)
     val discoveryManager = NsdDiscoveryManager(appContext)
@@ -91,13 +101,22 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     private var activeConnectionSpec: ConnectionSpec? = null
 
     private var loadDirJob: Job? = null
+    private var prefetchDirJob: Job? = null
     private var previewJob: Job? = null
     private var autoReconnectLoopJob: Job? = null
     private var handledInitialDeepLink = false
     private var attemptedAutoConnect = false
 
     private val reconnectMutex = Mutex()
-    private val thumbnailSemaphore = Semaphore(2)
+    private val thumbnailSemaphore = Semaphore(4)
+    private val dirCache = ConcurrentHashMap<String, CachedDirectory>()
+    private val inFlightThumbs = ConcurrentHashMap<String, CompletableDeferred<Bitmap?>>()
+    private val thumbDiskDir: File by lazy { File(appContext.cacheDir, "client_thumbs").apply { mkdirs() } }
+    @Volatile
+    private var diskThumbWriteCount = 0
+    private val thumbnailMemoryCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(4096)
+    }
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
@@ -365,7 +384,10 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                         thumbnailEpoch = it.thumbnailEpoch + 1
                     )
                 }
-                loadDirectory("")
+                dirCache.clear()
+                prefetchDirJob?.cancel()
+                inFlightThumbs.clear()
+                loadDirectory("", forceRefresh = true)
             } catch (e: Exception) {
                 closeBridgeQuietly()
                 val friendlyError = when (e) {
@@ -551,29 +573,152 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun loadDirectory(path: String) {
+    private fun serverScopeKey(): String {
+        val spec = activeConnectionSpec
+        return spec?.cloudId?.takeIf { it.isNotBlank() }
+            ?: spec?.directUrl?.takeIf { it.isNotBlank() }
+            ?: spec?.displayAddress
+            ?: "default"
+    }
+
+    private fun thumbKey(path: String, lastModified: Long): String =
+        "${serverScopeKey()}|$path|$lastModified"
+
+    private fun thumbDiskFile(cacheKey: String): File {
+        val digest = MessageDigest.getInstance("SHA-256").digest(cacheKey.toByteArray(Charsets.UTF_8))
+        val hex = buildString(32) {
+            for (i in 0 until 16) {
+                val b = digest[i].toInt() and 0xFF
+                append(Character.forDigit(b ushr 4, 16))
+                append(Character.forDigit(b and 0x0F, 16))
+            }
+        }
+        return File(thumbDiskDir, "$hex.jpg")
+    }
+
+    private fun trimThumbDiskCacheIfNeeded() {
+        val writes = ++diskThumbWriteCount
+        if (writes % 40 != 0) return
+        runCatching {
+            val files = thumbDiskDir.listFiles() ?: return
+            if (files.size <= 600) return
+            files.sortedBy { it.lastModified() }
+                .take(files.size - 450)
+                .forEach { it.delete() }
+        }
+    }
+
+    private fun putDirCache(path: String, items: List<CloudItem>) {
+        if (dirCache.size >= 80 && !dirCache.containsKey(path)) {
+            val oldestKey = dirCache.entries.minByOrNull { it.value.cachedAtMs }?.key
+            if (oldestKey != null) dirCache.remove(oldestKey)
+        }
+        dirCache[path] = CachedDirectory(items, System.currentTimeMillis())
+    }
+
+    private fun invalidateDirectoryCache(path: String) {
+        val clean = path.trim('/')
+        dirCache.remove(clean)
+        val prefix = if (clean.isEmpty()) "" else "$clean/"
+        if (prefix.isNotEmpty()) {
+            val iter = dirCache.keys.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().startsWith(prefix)) iter.remove()
+            }
+        }
+    }
+
+    private fun scheduleSubfolderPrefetch(parentPath: String, items: List<CloudItem>) {
+        prefetchDirJob?.cancel()
+        val foldersToWarm = items
+            .asSequence()
+            .filter { it.isDirectory }
+            .map { it.path.trim('/') }
+            .filter { p ->
+                val cached = dirCache[p]
+                cached == null || (System.currentTimeMillis() - cached.cachedAtMs) > 30_000L
+            }
+            .take(3)
+            .toList()
+        if (foldersToWarm.isEmpty()) return
+
+        prefetchDirJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(350L)
+            for (folderPath in foldersToWarm) {
+                if (!isActive || !_state.value.isConnected || _state.value.currentPath.trim('/') != parentPath.trim('/')) {
+                    break
+                }
+                val client = activeApiClient ?: break
+                if (activeTunnelBridge?.isAlive == false) break
+                runCatching { client.listFiles(folderPath) }
+                    .onSuccess { resp ->
+                        putDirCache(resp.path.trim('/'), resp.items)
+                    }
+                delay(120L)
+            }
+        }
+    }
+
+    fun loadDirectory(path: String, forceRefresh: Boolean = false) {
         if (!_state.value.isConnected) return
+        val cleanPath = path.trim('/')
         loadDirJob?.cancel()
+        prefetchDirJob?.cancel()
+
+        val cached = if (!forceRefresh) dirCache[cleanPath] else null
+        val cacheAgeMs = cached?.let { System.currentTimeMillis() - it.cachedAtMs } ?: Long.MAX_VALUE
+        if (cached != null) {
+            // แสดงรายการจากแคชทันที (0ms) แล้วค่อยรีเฟรชเงียบ ๆ เบื้องหลังหากเก่ากว่า 8 วิ
+            _state.update {
+                it.copy(
+                    currentPath = cleanPath,
+                    items = cached.items,
+                    isLoadingFiles = cacheAgeMs > 8_000L,
+                    browserError = null
+                )
+            }
+            if (cacheAgeMs <= 8_000L) {
+                scheduleSubfolderPrefetch(cleanPath, cached.items)
+                return
+            }
+        } else {
+            _state.update {
+                it.copy(
+                    currentPath = cleanPath,
+                    items = if (it.currentPath.trim('/') == cleanPath) it.items else emptyList(),
+                    isLoadingFiles = true,
+                    browserError = null
+                )
+            }
+        }
+
         loadDirJob = viewModelScope.launch {
-            _state.update { it.copy(isLoadingFiles = true, browserError = null) }
-            runCatching { withAutoReconnect { client -> client.listFiles(path) } }
+            runCatching { withAutoReconnect { client -> client.listFiles(cleanPath) } }
                 .onSuccess { resp ->
-                    _state.update {
-                        it.copy(
-                            currentPath = resp.path,
-                            items = resp.items,
+                    val normalized = resp.path.trim('/')
+                    putDirCache(normalized, resp.items)
+                    _state.update { cur ->
+                        if (cur.currentPath.trim('/') != cleanPath && cur.currentPath.trim('/') != normalized) {
+                            return@update cur
+                        }
+                        val unchanged = cached != null && cur.items == resp.items
+                        cur.copy(
+                            currentPath = normalized,
+                            items = if (unchanged) cur.items else resp.items,
                             isLoadingFiles = false,
                             browserError = null,
                             connectionLostMessage = null
                         )
                     }
+                    scheduleSubfolderPrefetch(normalized, resp.items)
                 }
                 .onFailure { e ->
                     if (e !is CancellationException) {
                         _state.update {
                             it.copy(
                                 isLoadingFiles = false,
-                                browserError = e.message ?: "โหลดรายชื่อไฟล์ไม่สำเร็จ กดลองใหม่เพื่อโหลดอีกครั้ง"
+                                browserError = if (cached != null) null
+                                else (e.message ?: "โหลดรายชื่อไฟล์ไม่สำเร็จ กดลองใหม่เพื่อโหลดอีกครั้ง")
                             )
                         }
                     }
@@ -582,8 +727,10 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshCurrentDirectory() {
+        val cur = _state.value.currentPath
+        invalidateDirectoryCache(cur)
         _state.update { it.copy(thumbnailEpoch = it.thumbnailEpoch + 1) }
-        loadDirectory(_state.value.currentPath)
+        loadDirectory(cur, forceRefresh = true)
     }
 
     fun navigateUp() {
@@ -592,24 +739,72 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         loadDirectory(parent)
     }
 
-    suspend fun fetchThumbnail(path: String): Bitmap? {
+    fun getCachedThumbnail(path: String, lastModified: Long = 0L): Bitmap? =
+        thumbnailMemoryCache.get(thumbKey(path, lastModified))
+
+    suspend fun fetchThumbnail(path: String, lastModified: Long = 0L): Bitmap? {
+        val key = thumbKey(path, lastModified)
+        thumbnailMemoryCache.get(key)?.let { return it }
         if (!_state.value.isConnected || _state.value.isReconnecting) return null
         if (activeTunnelBridge?.isAlive == false) {
             scheduleBackgroundReconnect()
             return null
         }
-        val client = activeApiClient ?: return null
-        return thumbnailSemaphore.withPermit {
-            if (!_state.value.isConnected || activeTunnelBridge?.isAlive == false) return@withPermit null
-            try {
-                client.fetchThumbnail(path, maxDim = 160)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (isRecoverableNetworkError(e)) {
-                    scheduleBackgroundReconnect()
+
+        // 1) ตรวจแคชบนดิสก์ก่อน (เร็วและไม่กินเครือข่าย)
+        val diskHit = withContext(Dispatchers.IO) {
+            runCatching {
+                val f = thumbDiskFile(key)
+                if (f.isFile && f.length() > 0L) BitmapFactory.decodeFile(f.absolutePath) else null
+            }.getOrNull()
+        }
+        if (diskHit != null) {
+            thumbnailMemoryCache.put(key, diskHit)
+            return diskHit
+        }
+
+        // 2) รวมคำขอซ้ำของไฟล์เดียวกันไม่ให้ยิงเครือข่ายซ้อนกัน
+        val mine = CompletableDeferred<Bitmap?>()
+        val existing = inFlightThumbs.putIfAbsent(key, mine)
+        if (existing != null) {
+            return existing.await()
+        }
+
+        var result: Bitmap? = null
+        try {
+            val client = activeApiClient ?: return null
+            result = thumbnailSemaphore.withPermit {
+                if (!_state.value.isConnected || activeTunnelBridge?.isAlive == false) return@withPermit null
+                try {
+                    val bytes = client.fetchThumbnailBytes(path, maxDim = 160) ?: return@withPermit null
+                    val bmp = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            if (decoded != null) {
+                                runCatching {
+                                    thumbDiskFile(key).writeBytes(bytes)
+                                    trimThumbDiskCacheIfNeeded()
+                                }
+                            }
+                            decoded
+                        }.getOrNull()
+                    }
+                    if (bmp != null) {
+                        thumbnailMemoryCache.put(key, bmp)
+                    }
+                    bmp
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    if (isRecoverableNetworkError(e)) {
+                        scheduleBackgroundReconnect()
+                    }
+                    null
                 }
-                null
             }
+            return result
+        } finally {
+            inFlightThumbs.remove(key, mine)
+            mine.complete(result)
         }
     }
 
@@ -929,7 +1124,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 else -> "อัปโหลดสำเร็จ $successCount/$totalFiles ไฟล์ (ล้มเหลว $failedCount: ${lastError ?: "ผิดพลาด"})"
             }
             onToast(msg)
-            loadDirectory(targetFolder)
+            invalidateDirectoryCache(targetFolder)
+            loadDirectory(targetFolder, forceRefresh = true)
         }
     }
 
@@ -1017,7 +1213,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             if (filesToUpload.isEmpty()) {
                 _state.update { it.copy(transferProgress = null) }
                 onToast("สร้างโฟลเดอร์ $rootName แล้ว (ไม่มีไฟล์ข้างใน)")
-                loadDirectory(baseRemotePath)
+                invalidateDirectoryCache(baseRemotePath)
+                loadDirectory(baseRemotePath, forceRefresh = true)
                 return@launch
             }
 
@@ -1060,7 +1257,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 "อัปโหลดโฟลเดอร์ $rootName สำเร็จ $successCount/$totalFiles ไฟล์ (ล้มเหลว $failedCount: ${lastError ?: "ผิดพลาด"})"
             }
             onToast(msg)
-            loadDirectory(baseRemotePath)
+            invalidateDirectoryCache(baseRemotePath)
+            loadDirectory(baseRemotePath, forceRefresh = true)
         }
     }
 
@@ -1082,7 +1280,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             runCatching { withAutoReconnect { client -> client.createFolder(targetFolder, folderName) } }
                 .onSuccess {
                     onToast("สร้างโฟลเดอร์ $folderName แล้ว")
-                    loadDirectory(targetFolder)
+                    invalidateDirectoryCache(targetFolder)
+                    loadDirectory(targetFolder, forceRefresh = true)
                 }
                 .onFailure { e ->
                     onToast("สร้างโฟลเดอร์ไม่สำเร็จ: ${e.message}")
@@ -1111,7 +1310,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 else -> "ลบสำเร็จ $ok/${items.size} รายการ (ล้มเหลว $fail: ${lastErr ?: "ผิดพลาด"})"
             }
             onToast(msg)
-            loadDirectory(targetFolder)
+            invalidateDirectoryCache(targetFolder)
+            loadDirectory(targetFolder, forceRefresh = true)
         }
     }
 
@@ -1124,7 +1324,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             runCatching { withAutoReconnect { client -> client.renameItem(item.path, clean) } }
                 .onSuccess { renamed ->
                     onToast("เปลี่ยนชื่อเป็น ${renamed.name} แล้ว")
-                    loadDirectory(targetFolder)
+                    invalidateDirectoryCache(targetFolder)
+                    loadDirectory(targetFolder, forceRefresh = true)
                 }
                 .onFailure { e ->
                     onToast("เปลี่ยนชื่อไม่สำเร็จ: ${e.message}")
@@ -1135,7 +1336,10 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     fun disconnect() {
         autoReconnectLoopJob?.cancel()
         loadDirJob?.cancel()
+        prefetchDirJob?.cancel()
         previewJob?.cancel()
+        dirCache.clear()
+        inFlightThumbs.clear()
         savedStore.setAutoConnectServer(null)
         val bridge = activeTunnelBridge
         val spec = activeConnectionSpec

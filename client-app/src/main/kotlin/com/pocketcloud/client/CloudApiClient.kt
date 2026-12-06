@@ -18,6 +18,10 @@ import com.pocketcloud.shared.LanSubnetUtils
 import com.pocketcloud.shared.ServerInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.decodeFromStream
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -45,6 +49,13 @@ class CloudApiClient(
         .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            }
+        )
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .proxySelector(LanNetworkRouter.directLanProxySelector)
         .apply {
             if (context != null) {
@@ -129,15 +140,18 @@ class CloudApiClient(
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     suspend fun listFiles(relativePath: String): FileListResponse = withContext(Dispatchers.IO) {
         val encoded = CloudProtocol.urlEncode(relativePath)
         val req = requestBuilder("/api/files?path=$encoded").get().build()
         okHttp.newCall(req).execute().use { resp ->
-            val bodyStr = resp.body?.string()
-            if (!resp.isSuccessful || bodyStr == null) {
-                throw parseError(resp.code, bodyStr)
+            val body = resp.body
+            if (!resp.isSuccessful || body == null) {
+                throw parseError(resp.code, body?.string())
             }
-            CloudProtocol.json.decodeFromString(bodyStr)
+            body.byteStream().buffered(32 * 1024).use { stream ->
+                CloudProtocol.json.decodeFromStream<FileListResponse>(stream)
+            }
         }
     }
 

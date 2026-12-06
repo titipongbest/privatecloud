@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -75,10 +76,11 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,7 +95,10 @@ import androidx.compose.ui.unit.sp
 import com.pocketcloud.shared.CloudItem
 import com.pocketcloud.shared.CloudProtocol
 import com.pocketcloud.shared.ServerInfo
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -117,7 +122,8 @@ fun FileBrowserScreen(
     thumbnailEpoch: Int,
     errorMessage: String?,
     transferProgress: TransferProgress?,
-    onLoadThumbnail: suspend (String) -> Bitmap?,
+    onGetCachedThumbnail: (String, Long) -> Bitmap? = { _, _ -> null },
+    onLoadThumbnail: suspend (String, Long) -> Bitmap?,
     onNavigateToPath: (String) -> Unit,
     onNavigateUp: () -> Unit,
     onRefresh: () -> Unit,
@@ -146,8 +152,7 @@ fun FileBrowserScreen(
     var selectionMode by remember { mutableStateOf(false) }
     var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    val thumbnails = remember { mutableStateMapOf<String, Bitmap>() }
-    val failedInEpoch = remember { mutableStateMapOf<String, Int>() }
+    val listState = rememberLazyListState()
     val dateFormatter = remember {
         DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").withZone(ZoneId.systemDefault())
     }
@@ -157,6 +162,9 @@ fun FileBrowserScreen(
         showSearch = false
         selectionMode = false
         selectedPaths = emptySet()
+        if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+            listState.scrollToItem(0)
+        }
     }
 
     LaunchedEffect(items) {
@@ -167,17 +175,20 @@ fun FileBrowserScreen(
         }
     }
 
-    LaunchedEffect(thumbnailEpoch) {
-        failedInEpoch.clear()
-    }
-
-    val filteredItems = remember(items, searchQuery) {
-        if (searchQuery.isBlank()) items
-        else items.filter { it.name.contains(searchQuery, ignoreCase = true) }
+    val filteredItems by produceState(initialValue = items, items, searchQuery) {
+        value = if (searchQuery.isBlank()) {
+            items
+        } else if (items.size <= 500) {
+            items.filter { it.name.contains(searchQuery, ignoreCase = true) }
+        } else {
+            withContext(Dispatchers.Default) {
+                items.filter { it.name.contains(searchQuery, ignoreCase = true) }
+            }
+        }
     }
 
     val selectedItemsList = remember(items, selectedPaths) {
-        items.filter { it.path in selectedPaths }
+        if (selectedPaths.isEmpty()) emptyList() else items.filter { it.path in selectedPaths }
     }
 
     BackHandler(enabled = selectionMode) {
@@ -353,8 +364,17 @@ fun FileBrowserScreen(
             BreadcrumbBar(
                 rootName = serverInfo.rootFolderName.ifBlank { "หน้าหลัก" },
                 currentPath = currentPath,
+                itemCount = items.size,
                 onSelectPath = onNavigateToPath
             )
+
+            if (isLoading && items.isNotEmpty()) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp)
+                )
+            }
 
             if (showSearch) {
                 OutlinedTextField(
@@ -505,45 +525,54 @@ fun FileBrowserScreen(
 
                     else -> {
                         LazyColumn(
+                            state = listState,
                             modifier = Modifier.fillMaxSize(),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            items(filteredItems, key = { it.path }) { item ->
-                                val cacheKey = "${item.path}:${item.lastModified}"
-                                val supportsThumbnail = !item.isDirectory && (
-                                    CloudProtocol.isImageMime(item.mimeType, item.name) ||
-                                        CloudProtocol.isVideoMime(item.mimeType, item.name)
-                                    )
-                                if (supportsThumbnail &&
-                                    !thumbnails.containsKey(cacheKey) &&
-                                    failedInEpoch[cacheKey] != thumbnailEpoch
+                            items(
+                                items = filteredItems,
+                                key = { it.path },
+                                contentType = { if (it.isDirectory) 0 else 1 }
+                            ) { item ->
+                                val isSelected = item.path in selectedPaths
+                                val supportsThumbnail = remember(item.isDirectory, item.mimeType, item.name) {
+                                    !item.isDirectory && (
+                                        CloudProtocol.isImageMime(item.mimeType, item.name) ||
+                                            CloudProtocol.isVideoMime(item.mimeType, item.name)
+                                        )
+                                }
+                                val thumbnail by produceState<Bitmap?>(
+                                    initialValue = if (supportsThumbnail) onGetCachedThumbnail(item.path, item.lastModified) else null,
+                                    key1 = item.path,
+                                    key2 = item.lastModified,
+                                    key3 = thumbnailEpoch
                                 ) {
-                                    LaunchedEffect(cacheKey, thumbnailEpoch) {
-                                        var loaded: Bitmap? = null
-                                        for (attempt in 0 until 2) {
-                                            loaded = onLoadThumbnail(item.path)
-                                            if (loaded != null) break
-                                            if (attempt == 0) delay(700L)
-                                        }
-                                        if (loaded != null) {
-                                            if (thumbnails.size >= 200) {
-                                                thumbnails.keys.firstOrNull()?.let { thumbnails.remove(it) }
-                                            }
-                                            thumbnails[cacheKey] = loaded
-                                            failedInEpoch.remove(cacheKey)
-                                        } else {
-                                            failedInEpoch[cacheKey] = thumbnailEpoch
-                                        }
+                                    if (!supportsThumbnail || value != null) return@produceState
+                                    // เลื่อนเร็ว ๆ ผ่านไฟล์นับพันรายการ: รอให้หยุดเลื่อนก่อนค่อยยิงเครือข่ายโหลดรูปย่อ
+                                    if (listState.isScrollInProgress) {
+                                        snapshotFlow { listState.isScrollInProgress }.first { !it }
+                                        delay(80L)
+                                    }
+                                    var loaded: Bitmap? = null
+                                    for (attempt in 0 until 2) {
+                                        loaded = onLoadThumbnail(item.path, item.lastModified)
+                                        if (loaded != null) break
+                                        if (attempt == 0) delay(500L)
+                                    }
+                                    if (loaded != null) {
+                                        value = loaded
                                     }
                                 }
+                                val formattedDate = remember(item.lastModified) {
+                                    if (item.lastModified > 0L) {
+                                        dateFormatter.format(Instant.ofEpochMilli(item.lastModified))
+                                    } else ""
+                                }
 
-                                val isSelected = item.path in selectedPaths
                                 CloudFileRow(
                                     item = item,
-                                    thumbnail = thumbnails[cacheKey],
-                                    formattedDate = if (item.lastModified > 0) {
-                                        dateFormatter.format(Instant.ofEpochMilli(item.lastModified))
-                                    } else "",
+                                    thumbnail = thumbnail,
+                                    formattedDate = formattedDate,
                                     allowWrite = serverInfo.allowWrite,
                                     selectionMode = selectionMode,
                                     isSelected = isSelected,
@@ -568,7 +597,7 @@ fun FileBrowserScreen(
                                     onDelete = { confirmDeleteItems = listOf(item) }
                                 )
                             }
-                            item { Spacer(Modifier.height(84.dp)) }
+                            item(key = "__bottom_spacer__", contentType = 2) { Spacer(Modifier.height(84.dp)) }
                         }
                     }
                 }
@@ -681,6 +710,7 @@ fun FileBrowserScreen(
 private fun BreadcrumbBar(
     rootName: String,
     currentPath: String,
+    itemCount: Int,
     onSelectPath: (String) -> Unit
 ) {
     val segments = remember(currentPath) {
@@ -691,26 +721,41 @@ private fun BreadcrumbBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
-            .horizontalScroll(rememberScrollState())
             .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
-        Text(
-            text = rootName,
-            color = MaterialTheme.colorScheme.primary,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 13.sp,
-            modifier = Modifier.clickable { onSelectPath("") }
-        )
-        segments.forEachIndexed { index, seg ->
-            Text("  ›  ", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-            val targetPath = segments.take(index + 1).joinToString("/")
-            val isLast = index == segments.lastIndex
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState())
+        ) {
             Text(
-                text = seg,
-                color = if (isLast) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
-                fontWeight = if (isLast) FontWeight.Bold else FontWeight.Medium,
+                text = rootName,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
                 fontSize = 13.sp,
-                modifier = Modifier.clickable { onSelectPath(targetPath) }
+                modifier = Modifier.clickable { onSelectPath("") }
+            )
+            segments.forEachIndexed { index, seg ->
+                Text("  ›  ", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                val targetPath = segments.take(index + 1).joinToString("/")
+                val isLast = index == segments.lastIndex
+                Text(
+                    text = seg,
+                    color = if (isLast) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                    fontWeight = if (isLast) FontWeight.Bold else FontWeight.Medium,
+                    fontSize = 13.sp,
+                    modifier = Modifier.clickable { onSelectPath(targetPath) }
+                )
+            }
+        }
+        if (itemCount > 0) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "$itemCount รายการ",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                maxLines = 1
             )
         }
     }
@@ -733,8 +778,20 @@ private fun CloudFileRow(
     onDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    val isVideo = !item.isDirectory && CloudProtocol.isVideoMime(item.mimeType, item.name)
-    val isStreamable = !item.isDirectory && CloudProtocol.isMediaStreamable(item.mimeType, item.name)
+    val isVideo = remember(item.isDirectory, item.mimeType, item.name) {
+        !item.isDirectory && CloudProtocol.isVideoMime(item.mimeType, item.name)
+    }
+    val isStreamable = remember(item.isDirectory, item.mimeType, item.name) {
+        !item.isDirectory && CloudProtocol.isMediaStreamable(item.mimeType, item.name)
+    }
+    val subtitle = remember(item.isDirectory, item.size, formattedDate) {
+        if (item.isDirectory) {
+            if (formattedDate.isNotBlank()) "โฟลเดอร์ • $formattedDate" else "โฟลเดอร์"
+        } else {
+            val sizeStr = CloudProtocol.formatFileSize(item.size)
+            if (formattedDate.isNotBlank()) "$sizeStr • $formattedDate" else sizeStr
+        }
+    }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -804,12 +861,6 @@ private fun CloudFileRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            val subtitle = if (item.isDirectory) {
-                if (formattedDate.isNotBlank()) "โฟลเดอร์ • $formattedDate" else "โฟลเดอร์"
-            } else {
-                val sizeStr = CloudProtocol.formatFileSize(item.size)
-                if (formattedDate.isNotBlank()) "$sizeStr • $formattedDate" else sizeStr
-            }
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,

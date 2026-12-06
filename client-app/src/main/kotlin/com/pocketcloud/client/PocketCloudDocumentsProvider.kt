@@ -67,7 +67,9 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         )
 
         private const val META_CACHE_TTL_MS = 2 * 60_000L
-        private const val MAX_META_CACHE = 8_000
+        private const val MAX_META_CACHE = 20_000
+        private const val DIR_CACHE_TTL_MS = 8_000L
+        private const val MAX_DIR_CACHE = 60
         private const val READ_AHEAD_CHUNK_BYTES = 256 * 1024
 
         fun encodeDocId(rootId: String, relativePath: String): String {
@@ -94,7 +96,14 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         val cachedAtMs: Long
     )
 
+    private data class CachedDirList(
+        val items: List<CloudItem>,
+        val allowWrite: Boolean,
+        val cachedAtMs: Long
+    )
+
     private val metaCache = ConcurrentHashMap<String, CachedDocMeta>()
+    private val dirListCache = ConcurrentHashMap<String, CachedDirList>()
     private var proxyThread: HandlerThread? = null
     private var proxyHandler: Handler? = null
 
@@ -107,6 +116,7 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
 
     override fun shutdown() {
         metaCache.clear()
+        dirListCache.clear()
         runCatching { proxyThread?.quitSafely() }
         proxyThread = null
         proxyHandler = null
@@ -145,8 +155,25 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         return entry
     }
 
+    private fun getCachedDirList(parentDocId: String): CachedDirList? {
+        val entry = dirListCache[parentDocId] ?: return null
+        if (System.currentTimeMillis() - entry.cachedAtMs > DIR_CACHE_TTL_MS) {
+            dirListCache.remove(parentDocId)
+            return null
+        }
+        return entry
+    }
+
+    private fun putCachedDirList(parentDocId: String, items: List<CloudItem>, allowWrite: Boolean) {
+        if (dirListCache.size >= MAX_DIR_CACHE) {
+            dirListCache.clear()
+        }
+        dirListCache[parentDocId] = CachedDirList(items, allowWrite, System.currentTimeMillis())
+    }
+
     private fun invalidateMeta(docId: String) {
         metaCache.remove(docId)
+        dirListCache.remove(docId)
         val prefix = "$docId/"
         val iter = metaCache.keys.iterator()
         while (iter.hasNext()) {
@@ -154,11 +181,18 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
                 iter.remove()
             }
         }
+        val dirIter = dirListCache.keys.iterator()
+        while (dirIter.hasNext()) {
+            if (dirIter.next().startsWith(prefix)) {
+                dirIter.remove()
+            }
+        }
     }
 
     private fun notifyChildrenChanged(rootId: String, parentPath: String) {
-        val ctx = context ?: return
         val parentDocId = encodeDocId(rootId, parentPath)
+        dirListCache.remove(parentDocId)
+        val ctx = context ?: return
         val uri = DocumentsContract.buildChildDocumentsUri(authority(ctx), parentDocId)
         runCatching { ctx.contentResolver.notifyChange(uri, null, false) }
     }
@@ -264,15 +298,22 @@ class PocketCloudDocumentsProvider : DocumentsProvider() {
         val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
         val (rootId, relPath) = decodeDocId(parentDocumentId)
 
-        val (items, allowWrite) = try {
-            runBlocking(Dispatchers.IO) {
-                CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
-                    val list = session.client.listFiles(relPath)
-                    list.items to session.serverInfo.allowWrite
+        val cachedDir = getCachedDirList(parentDocumentId)
+        val (items, allowWrite) = if (cachedDir != null) {
+            cachedDir.items to cachedDir.allowWrite
+        } else {
+            val fetched = try {
+                runBlocking(Dispatchers.IO) {
+                    CloudSessionPool.executeWithAutoReconnect(ctx, rootId) { session ->
+                        val list = session.client.listFiles(relPath)
+                        list.items to session.serverInfo.allowWrite
+                    }
                 }
+            } catch (e: Exception) {
+                throw FileNotFoundException("ไม่สามารถเชื่อมต่อคลาวด์ได้: ${e.message}")
             }
-        } catch (e: Exception) {
-            throw FileNotFoundException("ไม่สามารถเชื่อมต่อคลาวด์ได้: ${e.message}")
+            putCachedDirList(parentDocumentId, fetched.first, fetched.second)
+            fetched
         }
 
         for (item in items) {

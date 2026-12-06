@@ -514,4 +514,43 @@ class CloudServerClientTest {
             assertEquals(403, resp.code)
         }
     }
+
+    @Test
+    fun `large folder listing uses GZIP compression and decodes all 1500 items`() {
+        val bigDir = File(tempRoot, "BigFolder").apply { mkdirs() }
+        for (i in 0 until 1500) {
+            File(bigDir, "media_%04d.jpg".format(i)).createNewFile()
+        }
+        val baseUrl = baseUrl()
+
+        // 1) Explicit Accept-Encoding: gzip (bypasses OkHttp auto-gunzip) → verify Content-Encoding: gzip & huge shrinkage
+        var rawCompressedBytes = 0
+        client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/files?path=BigFolder")
+                .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                .addHeader("Accept-Encoding", "gzip")
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("gzip", resp.header("Content-Encoding"))
+            rawCompressedBytes = resp.body!!.bytes().size
+            assertTrue(rawCompressedBytes in 1..40_000, "Expected compact gzip payload, got $rawCompressedBytes bytes")
+        }
+
+        // 2) Normal OkHttp request (transparently sends Accept-Encoding: gzip and decompresses)
+        client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/files?path=BigFolder")
+                .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val bodyStr = resp.body!!.string()
+            assertTrue(bodyStr.length > rawCompressedBytes * 5, "GZIP should shrink JSON by >5x")
+            val parsed = CloudProtocol.json.decodeFromString<FileListResponse>(bodyStr)
+            assertEquals("BigFolder", parsed.path)
+            assertEquals(1500, parsed.items.size)
+        }
+    }
 }

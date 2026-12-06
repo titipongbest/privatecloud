@@ -2,11 +2,13 @@ package com.pocketcloud.shared
 
 import kotlinx.serialization.encodeToString
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.PushbackInputStream
 import java.nio.charset.StandardCharsets
+import java.util.zip.GZIPOutputStream
 
 data class CloudHttpRequest(
     val method: String,
@@ -106,7 +108,8 @@ class CloudRequestHandler(
                     )
                     val resp = FileListResponse(path = safePath, items = sorted)
                     onLog("เปิดดูโฟลเดอร์ /${safePath} (${sorted.size} รายการ)")
-                    jsonResponse(200, "OK", CloudProtocol.json.encodeToString(resp))
+                    val acceptsGzip = request.header("accept-encoding")?.contains("gzip", ignoreCase = true) == true
+                    jsonResponse(200, "OK", CloudProtocol.json.encodeToString(resp), gzip = acceptsGzip)
                 }
 
                 effectiveMethod == "GET" && path == "/api/download" -> {
@@ -424,9 +427,28 @@ class CloudRequestHandler(
         "Access-Control-Allow-Methods" to "GET, HEAD, POST, PUT, DELETE, OPTIONS"
     )
 
-    private fun jsonResponse(status: Int, statusText: String, jsonBody: String): CloudHttpResponse {
-        val bytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
-        return bytesResponse(status, statusText, "application/json; charset=utf-8", bytes)
+    private fun jsonResponse(
+        status: Int,
+        statusText: String,
+        jsonBody: String,
+        gzip: Boolean = false
+    ): CloudHttpResponse {
+        val rawBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+        if (gzip && rawBytes.size >= 1024) {
+            val baos = ByteArrayOutputStream((rawBytes.size / 4).coerceAtLeast(256))
+            GZIPOutputStream(baos).use { it.write(rawBytes) }
+            val compressed = baos.toByteArray()
+            if (compressed.size < rawBytes.size) {
+                return bytesResponse(
+                    status,
+                    statusText,
+                    "application/json; charset=utf-8",
+                    compressed,
+                    extraHeaders = mapOf("Content-Encoding" to "gzip", "Vary" to "Accept-Encoding")
+                )
+            }
+        }
+        return bytesResponse(status, statusText, "application/json; charset=utf-8", rawBytes)
     }
 
     private fun bytesResponse(
