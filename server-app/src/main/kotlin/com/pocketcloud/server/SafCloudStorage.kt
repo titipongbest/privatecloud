@@ -232,12 +232,18 @@ class SafCloudStorage(
             )
             val fastList = runCatching {
                 context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                    val items = ArrayList<CloudItem>(cursor.count.coerceAtLeast(16))
+                    val count = cursor.count.coerceAtLeast(0)
+                    val items = ArrayList<CloudItem>(count.coerceAtLeast(16))
+                    val nowMs = System.currentTimeMillis()
+                    if (pathCache.size + count >= maxCacheEntries) {
+                        pathCache.clear()
+                    }
                     val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                     val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                     val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
                     val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
                     val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    val prefix = if (relativePath.isBlank()) "" else "$relativePath/"
                     while (cursor.moveToNext()) {
                         val name = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else continue
                         if (name.isBlank() || name.startsWith(".pocketcloud_tmp_")) continue
@@ -246,7 +252,7 @@ class SafCloudStorage(
                         val isDir = rawMime == DocumentsContract.Document.MIME_TYPE_DIR
                         val size = if (!isDir && sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
                         val mod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
-                        val itemPath = if (relativePath.isBlank()) name else "$relativePath/$name"
+                        val itemPath = if (prefix.isEmpty()) name else "$prefix$name"
                         val mime = when {
                             isDir -> "inode/directory"
                             rawMime.isNotBlank() -> rawMime
@@ -254,9 +260,9 @@ class SafCloudStorage(
                         }
                         if (childDocId.isNotBlank()) {
                             val childUri = DocumentsContract.buildDocumentUriUsingTree(rootTreeUri, childDocId)
-                            putCachedDoc(
-                                itemPath,
-                                ResolvedDoc(childUri, childDocId, name, isDir, size, mod, mime)
+                            pathCache[itemPath] = CachedDoc(
+                                ResolvedDoc(childUri, childDocId, name, isDir, size, mod, mime),
+                                nowMs
                             )
                         }
                         items.add(

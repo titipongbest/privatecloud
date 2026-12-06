@@ -17,9 +17,12 @@ import com.pocketcloud.shared.FileListResponse
 import com.pocketcloud.shared.LanSubnetUtils
 import com.pocketcloud.shared.ServerInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.decodeFromStream
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType
@@ -28,12 +31,15 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.BufferedSink
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class CloudApiException(message: String, val code: Int = 0) : IOException(message)
 
@@ -51,11 +57,11 @@ class CloudApiClient(
         .writeTimeout(120, TimeUnit.SECONDS)
         .dispatcher(
             Dispatcher().apply {
-                maxRequests = 32
-                maxRequestsPerHost = 12
+                maxRequests = 16
+                maxRequestsPerHost = 6
             }
         )
-        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
         .proxySelector(LanNetworkRouter.directLanProxySelector)
         .apply {
             if (context != null) {
@@ -64,6 +70,25 @@ class CloudApiClient(
             }
         }
         .build()
+
+    private suspend fun executeCancellable(client: OkHttpClient, req: Request): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(req)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
 
     companion object {
         fun normalizeBaseUrl(raw: String): String {
@@ -131,7 +156,7 @@ class CloudApiClient(
 
     suspend fun getServerInfo(): ServerInfo = withContext(Dispatchers.IO) {
         val req = requestBuilder("/api/info").get().build()
-        okHttp.newCall(req).execute().use { resp ->
+        executeCancellable(okHttp, req).use { resp ->
             val bodyStr = resp.body?.string()
             if (!resp.isSuccessful || bodyStr == null) {
                 throw parseError(resp.code, bodyStr)
@@ -141,10 +166,23 @@ class CloudApiClient(
     }
 
     @OptIn(ExperimentalSerializationApi::class)
-    suspend fun listFiles(relativePath: String): FileListResponse = withContext(Dispatchers.IO) {
+    suspend fun listFiles(
+        relativePath: String,
+        offset: Int = 0,
+        limit: Int = 0,
+        query: String = "",
+        forceRefresh: Boolean = false
+    ): FileListResponse = withContext(Dispatchers.IO) {
         val encoded = CloudProtocol.urlEncode(relativePath)
-        val req = requestBuilder("/api/files?path=$encoded").get().build()
-        okHttp.newCall(req).execute().use { resp ->
+        val url = buildString {
+            append("/api/files?path=").append(encoded)
+            if (offset > 0) append("&offset=").append(offset)
+            if (limit > 0) append("&limit=").append(limit)
+            if (query.isNotBlank()) append("&q=").append(CloudProtocol.urlEncode(query.trim()))
+            if (forceRefresh) append("&refresh=1")
+        }
+        val req = requestBuilder(url).get().build()
+        executeCancellable(okHttp, req).use { resp ->
             val body = resp.body
             if (!resp.isSuccessful || body == null) {
                 throw parseError(resp.code, body?.string())
@@ -157,16 +195,27 @@ class CloudApiClient(
 
     private val thumbnailHttpClient: OkHttpClient by lazy {
         okHttp.newBuilder()
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 8
+                    maxRequestsPerHost = 3
+                }
+            )
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(18, TimeUnit.SECONDS)
             .build()
+    }
+
+    /** ยกเลิกคำขอรูปย่อที่ค้างอยู่ทั้งหมดทันทีเมื่อผู้ใช้กดเปลี่ยนโฟลเดอร์ เพื่อไม่ให้แย่งแบนด์วิดท์กับ /api/files */
+    fun cancelPendingThumbnails() {
+        runCatching { thumbnailHttpClient.dispatcher.cancelAll() }
     }
 
     suspend fun fetchThumbnailBytes(relativePath: String, maxDim: Int = 160): ByteArray? = withContext(Dispatchers.IO) {
         val encoded = CloudProtocol.urlEncode(relativePath)
         val req = requestBuilder("/api/thumbnail?path=$encoded&size=$maxDim").get().build()
         val client = if (maxDim <= 360) thumbnailHttpClient else okHttp
-        client.newCall(req).execute().use { resp ->
+        executeCancellable(client, req).use { resp ->
             if (resp.code == 404 || resp.code == 415 || resp.code == 400) {
                 return@use null
             }

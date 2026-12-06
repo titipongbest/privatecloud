@@ -40,7 +40,10 @@ data class CloudItem(
 @Serializable
 data class FileListResponse(
     val path: String,
-    val items: List<CloudItem>
+    val items: List<CloudItem>,
+    val total: Int = -1,
+    val offset: Int = 0,
+    val hasMore: Boolean = false
 )
 
 @Serializable

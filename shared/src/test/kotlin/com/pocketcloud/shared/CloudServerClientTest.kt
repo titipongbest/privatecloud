@@ -551,6 +551,54 @@ class CloudServerClientTest {
             val parsed = CloudProtocol.json.decodeFromString<FileListResponse>(bodyStr)
             assertEquals("BigFolder", parsed.path)
             assertEquals(1500, parsed.items.size)
+            assertEquals(1500, parsed.total)
+            assertEquals(false, parsed.hasMore)
+        }
+
+        // 3) Paginated request (Page 1 = 150 items, Page 2 = 300 items from server 30s RAM cache)
+        client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/files?path=BigFolder&offset=0&limit=150")
+                .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val page1 = CloudProtocol.json.decodeFromString<FileListResponse>(resp.body!!.string())
+            assertEquals(150, page1.items.size)
+            assertEquals(1500, page1.total)
+            assertEquals(0, page1.offset)
+            assertTrue(page1.hasMore)
+            assertEquals("media_0000.jpg", page1.items.first().name)
+        }
+
+        client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/files?path=BigFolder&offset=150&limit=300")
+                .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val page2 = CloudProtocol.json.decodeFromString<FileListResponse>(resp.body!!.string())
+            assertEquals(300, page2.items.size)
+            assertEquals(1500, page2.total)
+            assertEquals(150, page2.offset)
+            assertTrue(page2.hasMore)
+            assertEquals("media_0150.jpg", page2.items.first().name)
+        }
+
+        // 4) Server-side search across all 1500 items
+        client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/files?path=BigFolder&offset=0&limit=50&q=1499")
+                .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val found = CloudProtocol.json.decodeFromString<FileListResponse>(resp.body!!.string())
+            assertEquals(1, found.items.size)
+            assertEquals("media_1499.jpg", found.items.first().name)
+            assertEquals(1, found.total)
+            assertEquals(false, found.hasMore)
         }
     }
 }

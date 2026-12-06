@@ -48,6 +48,61 @@ class CloudRequestHandler(
     private val onLog: (String) -> Unit = {},
     private val onBytesTransferred: (Long) -> Unit = {}
 ) {
+    private data class CachedSortedDir(
+        val storageId: Int,
+        val items: List<CloudItem>,
+        val cachedAtMs: Long
+    )
+
+    private val sortedDirCache = java.util.concurrent.ConcurrentHashMap<String, CachedSortedDir>()
+    private val dirCacheTtlMs = 30_000L
+    private val maxDirCacheEntries = 40
+
+    private fun invalidateDirCache(path: String) {
+        val clean = path.trim('/')
+        sortedDirCache.remove(clean)
+        val parent = if (clean.contains('/')) clean.substringBeforeLast('/') else ""
+        sortedDirCache.remove(parent)
+        val prefix = if (clean.isEmpty()) "" else "$clean/"
+        if (prefix.isNotEmpty()) {
+            val iter = sortedDirCache.keys.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().startsWith(prefix)) iter.remove()
+            }
+        }
+    }
+
+    private fun listSortedCached(storage: CloudStorage, safePath: String, forceRefresh: Boolean): List<CloudItem>? {
+        val sid = System.identityHashCode(storage)
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val cached = sortedDirCache[safePath]
+            if (cached != null && cached.storageId == sid && (now - cached.cachedAtMs) <= dirCacheTtlMs) {
+                return cached.items
+            }
+        }
+        val raw = storage.listFiles(safePath) ?: return null
+        val keyed = ArrayList<Pair<CloudItem, String>>(raw.size)
+        for (item in raw) {
+            keyed.add(item to item.name.lowercase())
+        }
+        keyed.sortWith(
+            Comparator { a, b ->
+                val dirCmp = b.first.isDirectory.compareTo(a.first.isDirectory)
+                if (dirCmp != 0) dirCmp else a.second.compareTo(b.second)
+            }
+        )
+        val sorted = ArrayList<CloudItem>(keyed.size)
+        for (pair in keyed) {
+            sorted.add(pair.first)
+        }
+        if (sortedDirCache.size >= maxDirCacheEntries && !sortedDirCache.containsKey(safePath)) {
+            sortedDirCache.clear()
+        }
+        sortedDirCache[safePath] = CachedSortedDir(sid, sorted, System.currentTimeMillis())
+        return sorted
+    }
+
     fun handle(request: CloudHttpRequest): CloudHttpResponse {
         val rawMethod = request.method.uppercase()
         val isHead = rawMethod == "HEAD"
@@ -100,14 +155,37 @@ class CloudRequestHandler(
                 effectiveMethod == "GET" && path == "/api/files" -> {
                     val safePath = CloudProtocol.normalizeSafePath(queryParams["path"])
                         ?: return badRequest("เส้นทางไฟล์ไม่ถูกต้อง")
-                    val items = storage.listFiles(safePath)
+                    val forceRefresh = queryParams["refresh"] == "1" || queryParams["refresh"] == "true"
+                    val sorted = listSortedCached(storage, safePath, forceRefresh)
                         ?: return notFound("ไม่พบโฟลเดอร์: $safePath")
-                    val sorted = items.sortedWith(
-                        compareByDescending<CloudItem> { it.isDirectory }
-                            .thenBy { it.name.lowercase() }
+                    val q = queryParams["q"]?.trim().orEmpty()
+                    val matched = if (q.isEmpty()) {
+                        sorted
+                    } else {
+                        sorted.filter { it.name.contains(q, ignoreCase = true) }
+                    }
+                    val total = matched.size
+                    val offset = (queryParams["offset"]?.toIntOrNull() ?: 0).coerceIn(0, total)
+                    val limit = (queryParams["limit"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                    val pageItems = if (limit > 0) {
+                        val end = (offset + limit).coerceAtMost(total)
+                        matched.subList(offset, end)
+                    } else if (offset > 0) {
+                        matched.subList(offset, total)
+                    } else {
+                        matched
+                    }
+                    val hasMore = limit > 0 && (offset + pageItems.size) < total
+                    val resp = FileListResponse(
+                        path = safePath,
+                        items = pageItems,
+                        total = total,
+                        offset = offset,
+                        hasMore = hasMore
                     )
-                    val resp = FileListResponse(path = safePath, items = sorted)
-                    onLog("เปิดดูโฟลเดอร์ /${safePath} (${sorted.size} รายการ)")
+                    if (offset == 0) {
+                        onLog("เปิดดูโฟลเดอร์ /${safePath} (${total} รายการ)")
+                    }
                     val acceptsGzip = request.header("accept-encoding")?.contains("gzip", ignoreCase = true) == true
                     jsonResponse(200, "OK", CloudProtocol.json.encodeToString(resp), gzip = acceptsGzip)
                 }
@@ -142,6 +220,7 @@ class CloudRequestHandler(
                             "Internal Server Error",
                             CloudProtocol.json.encodeToString(ApiMessage(false, "สร้างโฟลเดอร์ไม่สำเร็จ"))
                         )
+                    invalidateDirCache(parentPath)
                     onLog("สร้างโฟลเดอร์: ${created.path}")
                     jsonResponse(201, "Created", CloudProtocol.json.encodeToString(created))
                 }
@@ -187,6 +266,7 @@ class CloudRequestHandler(
                         CloudProtocol.json.encodeToString(ApiMessage(false, "บันทึกไฟล์ไม่สำเร็จ"))
                     )
 
+                    invalidateDirCache(parentPath)
                     onLog("รับไฟล์อัปโหลด: ${saved.path} (${CloudProtocol.formatFileSize(totalWritten)})")
                     jsonResponse(201, "Created", CloudProtocol.json.encodeToString(saved))
                 }
@@ -210,6 +290,8 @@ class CloudRequestHandler(
                             "Internal Server Error",
                             CloudProtocol.json.encodeToString(ApiMessage(false, "เปลี่ยนชื่อไม่สำเร็จ หรือมีชื่อซ้ำอยู่แล้ว"))
                         )
+                    invalidateDirCache(safePath)
+                    invalidateDirCache(renamed.path)
                     onLog("เปลี่ยนชื่อ: $safePath -> ${renamed.path}")
                     jsonResponse(200, "OK", CloudProtocol.json.encodeToString(renamed))
                 }
@@ -227,6 +309,7 @@ class CloudRequestHandler(
                     if (!deleted) {
                         return notFound("ไม่พบไฟล์หรือลบไม่สำเร็จ: $safePath")
                     }
+                    invalidateDirCache(safePath)
                     onLog("ลบรายการ: $safePath")
                     jsonResponse(200, "OK", CloudProtocol.json.encodeToString(ApiMessage(true, "ลบสำเร็จ")))
                 }

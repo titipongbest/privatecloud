@@ -116,6 +116,11 @@ fun FileBrowserScreen(
     connectionMode: String,
     currentPath: String,
     items: List<CloudItem>,
+    totalItemCount: Int = items.size,
+    hasMoreItems: Boolean = false,
+    isLoadingMore: Boolean = false,
+    remoteSearchResults: List<CloudItem>? = null,
+    isSearchingRemote: Boolean = false,
     isLoading: Boolean,
     isReconnecting: Boolean,
     connectionLostMessage: String?,
@@ -124,6 +129,8 @@ fun FileBrowserScreen(
     transferProgress: TransferProgress?,
     onGetCachedThumbnail: (String, Long) -> Bitmap? = { _, _ -> null },
     onLoadThumbnail: suspend (String, Long) -> Bitmap?,
+    onLoadMore: () -> Unit = {},
+    onSearchQueryChange: (String) -> Unit = {},
     onNavigateToPath: (String) -> Unit,
     onNavigateUp: () -> Unit,
     onRefresh: () -> Unit,
@@ -162,9 +169,14 @@ fun FileBrowserScreen(
         showSearch = false
         selectionMode = false
         selectedPaths = emptySet()
+        onSearchQueryChange("")
         if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
             listState.scrollToItem(0)
         }
+    }
+
+    LaunchedEffect(searchQuery) {
+        onSearchQueryChange(searchQuery)
     }
 
     LaunchedEffect(items) {
@@ -175,20 +187,19 @@ fun FileBrowserScreen(
         }
     }
 
-    val filteredItems by produceState(initialValue = items, items, searchQuery) {
-        value = if (searchQuery.isBlank()) {
-            items
-        } else if (items.size <= 500) {
-            items.filter { it.name.contains(searchQuery, ignoreCase = true) }
-        } else {
-            withContext(Dispatchers.Default) {
+    val filteredItems by produceState(initialValue = items, items, searchQuery, remoteSearchResults) {
+        value = when {
+            searchQuery.isBlank() -> items
+            remoteSearchResults != null -> remoteSearchResults
+            items.size <= 500 -> items.filter { it.name.contains(searchQuery, ignoreCase = true) }
+            else -> withContext(Dispatchers.Default) {
                 items.filter { it.name.contains(searchQuery, ignoreCase = true) }
             }
         }
     }
 
-    val selectedItemsList = remember(items, selectedPaths) {
-        if (selectedPaths.isEmpty()) emptyList() else items.filter { it.path in selectedPaths }
+    val selectedItemsList = remember(filteredItems, selectedPaths) {
+        if (selectedPaths.isEmpty()) emptyList() else filteredItems.filter { it.path in selectedPaths }
     }
 
     BackHandler(enabled = selectionMode) {
@@ -364,11 +375,12 @@ fun FileBrowserScreen(
             BreadcrumbBar(
                 rootName = serverInfo.rootFolderName.ifBlank { "หน้าหลัก" },
                 currentPath = currentPath,
-                itemCount = items.size,
+                loadedCount = items.size,
+                totalCount = maxOf(totalItemCount, items.size),
                 onSelectPath = onNavigateToPath
             )
 
-            if (isLoading && items.isNotEmpty()) {
+            if ((isLoading && items.isNotEmpty()) || isSearchingRemote) {
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -524,6 +536,14 @@ fun FileBrowserScreen(
                     }
 
                     else -> {
+                        LaunchedEffect(listState, filteredItems.size, hasMoreItems, isLoadingMore, searchQuery) {
+                            if (!hasMoreItems || isLoadingMore || searchQuery.isNotBlank()) return@LaunchedEffect
+                            snapshotFlow {
+                                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                lastVisible >= (filteredItems.size - 35).coerceAtLeast(0)
+                            }.first { it }
+                            onLoadMore()
+                        }
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
@@ -596,6 +616,25 @@ fun FileBrowserScreen(
                                     },
                                     onDelete = { confirmDeleteItems = listOf(item) }
                                 )
+                            }
+                            if (isLoadingMore && searchQuery.isBlank()) {
+                                item(key = "__loading_more__", contentType = 2) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 14.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = "กำลังโหลดรายการเพิ่มเติม...",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
                             }
                             item(key = "__bottom_spacer__", contentType = 2) { Spacer(Modifier.height(84.dp)) }
                         }
@@ -710,7 +749,8 @@ fun FileBrowserScreen(
 private fun BreadcrumbBar(
     rootName: String,
     currentPath: String,
-    itemCount: Int,
+    loadedCount: Int,
+    totalCount: Int,
     onSelectPath: (String) -> Unit
 ) {
     val segments = remember(currentPath) {
@@ -749,10 +789,10 @@ private fun BreadcrumbBar(
                 )
             }
         }
-        if (itemCount > 0) {
+        if (totalCount > 0) {
             Spacer(Modifier.width(8.dp))
             Text(
-                text = "$itemCount รายการ",
+                text = if (loadedCount in 1 until totalCount) "$loadedCount/$totalCount รายการ" else "$totalCount รายการ",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 12.sp,
                 maxLines = 1
