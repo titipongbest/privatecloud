@@ -96,9 +96,45 @@ jobs:
           name: release-windows-exe
           path: python-client/dist/PocketCloudClient.exe
 
+  build-windows-server-release:
+    name: Build Windows Server (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python Server dependencies & PyInstaller
+        working-directory: python-server
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run Python Server unit & E2E tests
+        working-directory: python-server
+        run: python -m unittest discover -s tests -v
+
+      - name: Build standalone PocketCloudServer.exe
+        working-directory: python-server
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --hidden-import=zeroconf --name PocketCloudServer main.py
+
+      - name: Smoke-test compiled PocketCloudServer.exe
+        working-directory: python-server
+        run: .\dist\PocketCloudServer.exe --self-test
+
+      - name: Upload Windows Server EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-server-exe
+          path: python-server/dist/PocketCloudServer.exe
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-android-release, build-windows-release]
+    needs: [build-android-release, build-windows-release, build-windows-server-release]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -110,10 +146,16 @@ jobs:
           name: release-android-apks
           path: dist-assets
 
-      - name: Download Windows EXE
+      - name: Download Windows Client EXE
         uses: actions/download-artifact@v4
         with:
           name: release-windows-exe
+          path: dist-assets
+
+      - name: Download Windows Server EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-server-exe
           path: dist-assets
 
       - name: Prepare release files and publish GitHub Release
@@ -133,30 +175,35 @@ jobs:
           mkdir -p release-out
           SERVER_APK=$(find dist-assets -name "server-app-release.apk" | head -n1)
           CLIENT_APK=$(find dist-assets -name "client-app-release.apk" | head -n1)
-          WIN_EXE=$(find dist-assets -name "PocketCloudClient.exe" | head -n1)
+          WIN_CLIENT_EXE=$(find dist-assets -name "PocketCloudClient.exe" | head -n1)
+          WIN_SERVER_EXE=$(find dist-assets -name "PocketCloudServer.exe" | head -n1)
 
           cp "$SERVER_APK" "release-out/PocketCloud-Server-${TAG}.apk"
           cp "$CLIENT_APK" "release-out/PocketCloud-Client-${TAG}.apk"
-          cp "$WIN_EXE" "release-out/PocketCloud-Client-Windows.exe"
+          cp "$WIN_CLIENT_EXE" "release-out/PocketCloud-Client-Windows.exe"
+          cp "$WIN_SERVER_EXE" "release-out/PocketCloud-Server-Windows.exe"
           ls -lh release-out/
 
           cat <<EOF > release_notes.md
           ## PocketCloud ${TAG}
 
-          ### มีอะไรใหม่ใน ${TAG} (ตั้งขนาดแคชไฟล์ได้ + แชร์แคชร่วมกันทั้งในแอปและ BestSpace)
-          - **ระบบแคชไฟล์รวมศูนย์บนดิสก์ (Unified LRU File & Block Cache)** ที่แชร์ข้อมูลร่วมกันทั้ง:
-            - **ในแอป PocketCloud Client**: พรีวิวรูปภาพ, อ่านไฟล์ข้อความ, "เปิดด้วยแอปอื่น" และ **สตรีมวิดีโอ/เสียง (Media3 ExoPlayer)**
-            - **BestSpace / แอป Files ของระบบ (SAF `PocketCloudDocumentsProvider`)**: เปิดดูรูป เอกสาร และสตรีมวิดีโอจาก BestSpace จะเก็บแคชบล็อกขนาด 512 KB ไว้ในแอป ทำให้เปิดซ้ำหรือกรอวิดีโอรอบถัดไปได้ทันทีโดยแทบไม่ต้องโหลดใหม่ (และไฟล์ที่เปิดในแอป Client ก็ใช้แคชร่วมกับ BestSpace ได้ทันที!)
-          - **หน้าตั้งค่าขนาดแคชไฟล์ในแอป Client** (ปุ่มรูปดิสก์บนแถบด้านบนทั้งหน้าเชื่อมต่อและหน้าเบราว์เซอร์ไฟล์):
-            - เลือกขนาดแคชสูงสุดได้ทันที (`ปิด`, `256 MB`, `512 MB`, `1 GB`, `2 GB`, `4 GB`, `8 GB`) หรือ **กรอกขนาดเองได้สูงสุด 32 GB**
-            - แสดงพื้นที่แคชที่ใช้ไปจริงแบบเรียลไทม์ (จำนวนไฟล์เต็ม + บล็อกสตรีม + แคชรูปย่อ) พร้อมปุ่ม **ล้างแคชไฟล์** และ **ล้างทั้งหมด**
-            - ล้างแคชเก่าอัตโนมัติแบบ LRU เมื่อเกินขนาดที่ตั้งไว้ และล้างแคชไฟล์เดิมอัตโนมัติเมื่อมีการลบ เปลี่ยนชื่อ หรือแก้ไขไฟล์
-          - **รวมระบบความปลอดภัยระดับจัดเต็มจาก v1.5.0 ครบถ้วน**: Direct HTTPS (TLS 1.3/1.2) + SHA-256 Certificate Pinning, Cloud ID E2EE + ECDH P-256 PFS + AAD, Android Keystore และป้องกันการเดารหัส PIN
+          ### มีอะไรใหม่ใน ${TAG} (เพิ่ม PocketCloud Server สำหรับ Windows PC `.exe` — ฟังก์ชันครบเทียบเท่ามือถือ ใช้แทนกันได้ 100%)
+          - **PocketCloud-Server-Windows.exe (ใหม่!)**: เปลี่ยนโฟลเดอร์ใดก็ได้บนคอมพิวเตอร์ Windows เป็นคลาวด์ส่วนตัวแทนมือถือ Server ได้ทันที (ไฟล์เดียว ไม่ต้องลง Python)
+            - **ฟังก์ชันครบ 100% เหมือนแอป Server บนมือถือ**:
+              - เข้ารหัส **Direct HTTPS (TLS 1.3/1.2)** พร้อมใบรับรอง ECDSA P-256 ประจำเครื่อง และ **SHA-256 Certificate Pinning**
+              - รองรับ **Cloud ID 6 หลัก (E2EE + Ephemeral ECDH P-256 PFS + Topic AAD)** เชื่อมต่อข้าม Wi-Fi / 4G / 5G ได้ทันที
+              - แสดง **QR Code** บนหน้าจอคอม ให้แอป Android Client สแกนเชื่อมต่อได้ทันที (ฝัง URL + PIN + Cloud ID + TLS Pin ครบ)
+              - ค้นหาอัตโนมัติครบ 3 ชั้น (**UDP LAN Beacon + mDNS/NSD + Same-WAN Cloud Auto-Discovery**)
+              - รองรับทุก API เหมือนมือถือ: ดูรายการไฟล์พร้อม **GZIP + Pagination + ค้นหา**, พรีวิวรูปภาพ (Pillow Thumbnail + EXIF Auto-Rotate), สตรีมวิดีโอ/เสียงทันที (**HTTP 206 Range**), อัปโหลดแบบ Streaming/Chunked, สร้างโฟลเดอร์, เปลี่ยนชื่อ, ลบ, โหมดอ่านอย่างเดียว, ป้องกันเดารหัส PIN (HTTP 429) และ Custom Relay Server
+              - ใช้ร่วมกับ **PocketCloud Android Client**, **BestSpace / แอป Files ของระบบ (SAF)** และ **Windows Client** ได้แทนมือถือ Server ทุกประการ
+              - รองรับโหมด `--headless --folder <path>` สำหรับรันเป็น CLI/NAS บน PC ด้วย
+          - **รวมฟีเจอร์ทั้งหมดก่อนหน้าครบถ้วน**: ตั้งขนาดแคชไฟล์ในแอป Client ร่วมกับ BestSpace (v1.5.1), ความปลอดภัยระดับจัดเต็ม TLS + ECDH PFS + Keystore (v1.5.0), SAF BestSpace 4-thread ProxyIO & 512 KB read-ahead
 
           ### ไฟล์ดาวน์โหลด
-          - **PocketCloud-Server-${TAG}.apk** — ติดตั้งบนมือถือเครื่องที่ต้องการแชร์ไฟล์เป็นคลาวด์ (Android 8.0+)
-          - **PocketCloud-Client-${TAG}.apk** — ติดตั้งบนมือถืออีกเครื่องเพื่อเปิดดูไฟล์/รูป/สตรีมวิดีโอ และเชื่อมเข้าแอป Files / BestSpace (Android 8.0+)
-          - **PocketCloud-Client-Windows.exe** — โปรแกรม Client สำหรับ Windows Desktop (รองรับ TLS Pinning + ECDH PFS ครบถ้วน)
+          - **PocketCloud-Server-Windows.exe** — โปรแกรม **Server สำหรับ Windows PC** (ไฟล์เดียว เปลี่ยนโฟลเดอร์ในคอมเป็นคลาวด์ส่วนตัว แทนมือถือ Server ได้ 100%)
+          - **PocketCloud-Client-Windows.exe** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว)
+          - **PocketCloud-Server-${TAG}.apk** — แอป Server สำหรับมือถือ Android (Android 8.0+)
+          - **PocketCloud-Client-${TAG}.apk** — แอป Client สำหรับมือถือ Android + เชื่อมเข้า BestSpace / แอป Files (Android 8.0+)
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -165,12 +212,14 @@ jobs:
               "release-out/PocketCloud-Server-${TAG}.apk" \
               "release-out/PocketCloud-Client-${TAG}.apk" \
               "release-out/PocketCloud-Client-Windows.exe" \
+              "release-out/PocketCloud-Server-Windows.exe" \
               --clobber
           else
             gh release create "$TAG" \
               "release-out/PocketCloud-Server-${TAG}.apk" \
               "release-out/PocketCloud-Client-${TAG}.apk" \
               "release-out/PocketCloud-Client-Windows.exe" \
+              "release-out/PocketCloud-Server-Windows.exe" \
               --title "PocketCloud ${TAG}" \
               --notes-file release_notes.md \
               --latest

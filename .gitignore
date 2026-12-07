@@ -15,3 +15,7 @@ python-client/.venv/
 python-client/dist/
 python-client/build/
 python-client/*.spec
+python-server/.venv/
+python-server/dist/
+python-server/build/
+python-server/*.spec
