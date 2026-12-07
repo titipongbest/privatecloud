@@ -399,24 +399,21 @@ class EncryptedPubSubTunnel:
             seq = struct.unpack("!i", plain[1:5])[0]
             inner_type = plain[5]
             inner_bytes = plain[6:]
-            ready: List[Tuple[int, bytes]] = []
             ack_to_send = -1
             with self._rx_lock:
                 if seq < self._expected_rx_seq:
                     ack_to_send = self._expected_rx_seq - 1
                 elif seq == self._expected_rx_seq:
-                    ready.append((inner_type, inner_bytes))
+                    self._delivery_q.put((inner_type, inner_bytes))
                     self._expected_rx_seq += 1
                     while self._expected_rx_seq in self._out_of_order:
-                        ready.append(self._out_of_order.pop(self._expected_rx_seq))
+                        self._delivery_q.put(self._out_of_order.pop(self._expected_rx_seq))
                         self._expected_rx_seq += 1
                     ack_to_send = self._expected_rx_seq - 1
                 elif seq - self._expected_rx_seq <= self.MAX_WINDOW * 2:
                     self._out_of_order[seq] = (inner_type, inner_bytes)
             if ack_to_send >= 1:
                 self._send_ack(ack_to_send)
-            for item in ready:
-                self._delivery_q.put(item)
         elif pkt_type == PKT_CLOSE:
             self.close()
 

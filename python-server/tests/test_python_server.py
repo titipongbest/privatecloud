@@ -356,14 +356,14 @@ class PocketCloudPythonServerTest(unittest.TestCase):
                     data=data,
                     timeout=10.0,
                 )
-                self.assertEqual(r_up.status_code, 201)
+                self.assertEqual(r_up.status_code, 201, r_up.text)
 
                 r_dl = requests.get(
                     f"http://127.0.0.1:{local_port}/api/download?path=tunnel.bin",
                     headers={HEADER_TOKEN: pin},
                     timeout=10.0,
                 )
-                self.assertEqual(r_dl.status_code, 200)
+                self.assertEqual(r_dl.status_code, 200, r_dl.text)
                 self.assertEqual(r_dl.content, data)
             finally:
                 if bridge is not None:
