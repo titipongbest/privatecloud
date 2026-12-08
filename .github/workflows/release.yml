@@ -187,20 +187,16 @@ jobs:
           cat <<EOF > release_notes.md
           ## PocketCloud ${TAG}
 
-          ### มีอะไรใหม่ใน ${TAG} (เพิ่ม PocketCloud Server สำหรับ Windows PC `.exe` — ฟังก์ชันครบเทียบเท่ามือถือ ใช้แทนกันได้ 100%)
-          - **PocketCloud-Server-Windows.exe (ใหม่!)**: เปลี่ยนโฟลเดอร์ใดก็ได้บนคอมพิวเตอร์ Windows เป็นคลาวด์ส่วนตัวแทนมือถือ Server ได้ทันที (ไฟล์เดียว ไม่ต้องลง Python)
-            - **ฟังก์ชันครบ 100% เหมือนแอป Server บนมือถือ**:
-              - เข้ารหัส **Direct HTTPS (TLS 1.3/1.2)** พร้อมใบรับรอง ECDSA P-256 ประจำเครื่อง และ **SHA-256 Certificate Pinning**
-              - รองรับ **Cloud ID 6 หลัก (E2EE + Ephemeral ECDH P-256 PFS + Topic AAD)** เชื่อมต่อข้าม Wi-Fi / 4G / 5G ได้ทันที
-              - แสดง **QR Code** บนหน้าจอคอม ให้แอป Android Client สแกนเชื่อมต่อได้ทันที (ฝัง URL + PIN + Cloud ID + TLS Pin ครบ)
-              - ค้นหาอัตโนมัติครบ 3 ชั้น (**UDP LAN Beacon + mDNS/NSD + Same-WAN Cloud Auto-Discovery**)
-              - รองรับทุก API เหมือนมือถือ: ดูรายการไฟล์พร้อม **GZIP + Pagination + ค้นหา**, พรีวิวรูปภาพ (Pillow Thumbnail + EXIF Auto-Rotate), สตรีมวิดีโอ/เสียงทันที (**HTTP 206 Range**), อัปโหลดแบบ Streaming/Chunked, สร้างโฟลเดอร์, เปลี่ยนชื่อ, ลบ, โหมดอ่านอย่างเดียว, ป้องกันเดารหัส PIN (HTTP 429) และ Custom Relay Server
-              - ใช้ร่วมกับ **PocketCloud Android Client**, **BestSpace / แอป Files ของระบบ (SAF)** และ **Windows Client** ได้แทนมือถือ Server ทุกประการ
-              - รองรับโหมด `--headless --folder <path>` สำหรับรันเป็น CLI/NAS บน PC ด้วย
-          - **รวมฟีเจอร์ทั้งหมดก่อนหน้าครบถ้วน**: ตั้งขนาดแคชไฟล์ในแอป Client ร่วมกับ BestSpace (v1.5.1), ความปลอดภัยระดับจัดเต็ม TLS + ECDH PFS + Keystore (v1.5.0), SAF BestSpace 4-thread ProxyIO & 512 KB read-ahead
+          ### มีอะไรใหม่ใน ${TAG} (แก้ปัญหาบันทึกทับไฟล์ PDF / `[WinError 5] Access is denied` บน Windows PC Server)
+          - **แก้ไขข้อผิดพลาด `[WinError 5] Access is denied` ตอนแก้ไข/บันทึกทับไฟล์บน `PocketCloud-Server-Windows.exe`**:
+            - ปลดสถานะ Read-Only ของไฟล์ปลายทางอัตโนมัติก่อนเขียนทับ
+            - เพิ่มระบบ Retry อัตโนมัติเมื่อ Windows Defender / แฮนเดิลอ่านไฟล์กำลังปล่อยล็อก
+            - เพิ่มระบบ **In-Place Overwrite Fallback** (เขียนทับและตัดขนาดไฟล์ตรง ๆ) กรณีที่ Windows บล็อก `MoveFileExW` / `os.replace` ทำให้แก้ไขและบันทึกไฟล์ PDF จากมือถือกลับเข้า PC ได้ลื่นไหลไม่ติด `WinError 5`
+            - ซ่อนไฟล์ชั่วคราว `.pctmp_*` ไม่ให้โผล่ระหว่างอัปโหลด และรองรับการเปลี่ยนชื่อ/ลบไฟล์ Read-Only บน Windows
+          - **รวมฟีเจอร์ทั้งหมดจาก v1.6.0 ครบถ้วน**: Windows PC Server `.exe` ครบทุกฟังก์ชันเหมือนมือถือ, ตั้งขนาดแคชไฟล์ร่วมกับ BestSpace (v1.5.1), ความปลอดภัยระดับจัดเต็ม Direct HTTPS TLS 1.3/1.2 + SHA-256 Pinning + Cloud ID E2EE PFS (v1.5.0)
 
           ### ไฟล์ดาวน์โหลด
-          - **PocketCloud-Server-Windows.exe** — โปรแกรม **Server สำหรับ Windows PC** (ไฟล์เดียว เปลี่ยนโฟลเดอร์ในคอมเป็นคลาวด์ส่วนตัว แทนมือถือ Server ได้ 100%)
+          - **PocketCloud-Server-Windows.exe** — โปรแกรม **Server สำหรับ Windows PC** (อัปเดตแก้ `[WinError 5]` ตอนบันทึกทับไฟล์ PDF/เอกสารแล้ว)
           - **PocketCloud-Client-Windows.exe** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว)
           - **PocketCloud-Server-${TAG}.apk** — แอป Server สำหรับมือถือ Android (Android 8.0+)
           - **PocketCloud-Client-${TAG}.apk** — แอป Client สำหรับมือถือ Android + เชื่อมเข้า BestSpace / แอป Files (Android 8.0+)

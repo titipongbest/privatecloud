@@ -29,6 +29,7 @@ import shutil
 import socket
 import socketserver
 import ssl
+import stat
 import struct
 import subprocess
 import threading
@@ -602,6 +603,8 @@ class LocalDiskCloudStorage:
         try:
             with os.scandir(target) as it:
                 for entry in it:
+                    if ".pctmp_" in entry.name:
+                        continue
                     try:
                         st = entry.stat(follow_symlinks=True)
                         is_dir = entry.is_dir(follow_symlinks=True)
@@ -653,6 +656,110 @@ class LocalDiskCloudStorage:
         except (OSError, ValueError):
             return None
 
+    @staticmethod
+    def _clear_readonly(path: str) -> None:
+        try:
+            if os.path.exists(path):
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+
+    @classmethod
+    def _safe_remove(cls, path: str) -> None:
+        if not os.path.exists(path):
+            return
+        cls._clear_readonly(path)
+        for delay in (0.0, 0.05, 0.15, 0.3):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                os.remove(path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                continue
+
+        # Defender/antivirus may still hold the temp file briefly — retry cleanup in background
+        def _delayed_cleanup(target: str) -> None:
+            for d in (1.5, 3.0, 6.0):
+                time.sleep(d)
+                try:
+                    if not os.path.exists(target):
+                        return
+                    cls._clear_readonly(target)
+                    os.remove(target)
+                    return
+                except OSError:
+                    continue
+
+        threading.Thread(target=_delayed_cleanup, args=(path,), daemon=True).start()
+
+    @classmethod
+    def _safe_replace_file(cls, tmp_path: str, dest_path: str) -> None:
+        """
+        Windows-resilient atomic replace:
+        1) Clears READONLY bit on destination (Windows MoveFileExW fails with WinError 5 on read-only targets).
+        2) Retries os.replace() with short backoff to outlast Windows Defender scans and closing read handles.
+        3) Falls back to in-place overwrite + truncate when WinError 5/32 still blocks rename-over-target
+           (e.g. Explorer preview / shared handle / parent folder ACL without Delete permission).
+        """
+        if os.path.exists(dest_path):
+            cls._clear_readonly(dest_path)
+
+        last_err: Optional[OSError] = None
+        for delay in (0.0, 0.05, 0.1, 0.15, 0.25, 0.35, 0.5, 0.7):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                os.replace(tmp_path, dest_path)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                cls._clear_readonly(dest_path)
+            except OSError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if winerr in (5, 32, 33):
+                    last_err = exc
+                    cls._clear_readonly(dest_path)
+                else:
+                    raise
+
+        # Fallback: overwrite destination file in-place (works when MoveFileExW is denied on Windows)
+        if os.path.isfile(dest_path):
+            cls._clear_readonly(dest_path)
+            for delay in (0.0, 0.1, 0.25):
+                if delay > 0:
+                    time.sleep(delay)
+                try:
+                    with open(tmp_path, "rb") as src_f, open(dest_path, "r+b") as dst_f:
+                        dst_f.seek(0)
+                        while True:
+                            chunk = src_f.read(65536)
+                            if not chunk:
+                                break
+                            dst_f.write(chunk)
+                        dst_f.truncate()
+                        dst_f.flush()
+                        try:
+                            os.fsync(dst_f.fileno())
+                        except OSError:
+                            pass
+                    cls._safe_remove(tmp_path)
+                    return
+                except OSError as exc:
+                    last_err = exc
+                    continue
+
+        if isinstance(last_err, PermissionError) or getattr(last_err, "winerror", None) in (5, 32, 33):
+            raise PermissionError(
+                f"Windows ปฏิเสธสิทธิ์เขียนทับไฟล์ '{os.path.basename(dest_path)}' "
+                f"(อาจเปิดค้างอยู่ในโปรแกรมอื่นบน PC เช่น Edge/Chrome/Adobe/Preview Pane หรือติดสิทธิ์โฟลเดอร์) "
+                f"— กรุณาปิดโปรแกรมที่เปิดไฟล์นี้อยู่แล้วลองบันทึกใหม่ ({last_err})"
+            ) from last_err
+        if last_err is not None:
+            raise last_err
+
     def save_file(
         self,
         parent_rel: str,
@@ -672,16 +779,13 @@ class LocalDiskCloudStorage:
         try:
             with open(tmp, "wb") as out:
                 writer(out)
-            os.replace(tmp, dest)
+                out.flush()
+            self._safe_replace_file(tmp, dest)
             st = os.stat(dest)
             rel = f"{parent_rel}/{name}" if parent_rel else name
             return self._to_item(dest, rel, name, st, False)
         except Exception:
-            try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except OSError:
-                pass
+            self._safe_remove(tmp)
             raise
 
     def rename(self, relative_path: str, new_name: str) -> Optional[dict]:
@@ -697,28 +801,45 @@ class LocalDiskCloudStorage:
             return None
         if os.path.exists(dst):
             return None
-        try:
-            os.rename(src, dst)
-            st = os.stat(dst)
-            is_dir = os.path.isdir(dst)
-            parent_rel = relative_path.rsplit("/", 1)[0] if "/" in relative_path else ""
-            new_rel = f"{parent_rel}/{new_name}" if parent_rel else new_name
-            return self._to_item(dst, new_rel, new_name, st, is_dir)
-        except OSError:
-            return None
+        for delay in (0.0, 0.08, 0.2, 0.4):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                os.rename(src, dst)
+                st = os.stat(dst)
+                is_dir = os.path.isdir(dst)
+                parent_rel = relative_path.rsplit("/", 1)[0] if "/" in relative_path else ""
+                new_rel = f"{parent_rel}/{new_name}" if parent_rel else new_name
+                return self._to_item(dst, new_rel, new_name, st, is_dir)
+            except OSError:
+                self._clear_readonly(src)
+                continue
+        return None
 
     def delete(self, relative_path: str) -> bool:
         target = self.resolve_path(relative_path)
         if target is None or not os.path.exists(target) or target == self.root_dir:
             return False
-        try:
-            if os.path.isdir(target):
-                shutil.rmtree(target)
-            else:
-                os.remove(target)
-            return True
-        except OSError:
-            return False
+
+        def _on_rm_err(func, p, _exc_info):
+            self._clear_readonly(p)
+            func(p)
+
+        for delay in (0.0, 0.08, 0.2, 0.4):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                if os.path.isdir(target):
+                    shutil.rmtree(target, onerror=_on_rm_err)
+                else:
+                    self._clear_readonly(target)
+                    os.remove(target)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError:
+                continue
+        return False
 
     def create_thumbnail_jpeg(self, relative_path: str, max_dim: int = 320) -> Optional[bytes]:
         target = self.resolve_path(relative_path)

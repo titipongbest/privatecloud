@@ -390,6 +390,63 @@ class PocketCloudPythonServerTest(unittest.TestCase):
         finally:
             beacon.stop()
 
+    def test_overwrite_readonly_pdf_and_winerror5_fallback(self):
+        import stat
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = "12345678"
+            cfg = ServerConfig(device_name="WinOverwriteTest", folder_path=tmp, port=0, access_pin=pin, allow_write=True)
+            storage = LocalDiskCloudStorage(tmp)
+            handler = CloudRequestHandler(storage_provider=lambda: storage, config_provider=lambda: cfg)
+            srv = EmbeddedHttpsServer(port=0, handler=handler, ssl_context=None)
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            headers = {HEADER_TOKEN: pin}
+            pdf_name = "MITSUBISHI FUSO body builder manual.pdf"
+            pdf_path = os.path.join(tmp, pdf_name)
+            try:
+                # 1. Create a read-only PDF file and overwrite it via /api/upload
+                with open(pdf_path, "wb") as f:
+                    f.write(b"%PDF-1.4 ORIGINAL CONTENT" * 100)
+                os.chmod(pdf_path, stat.S_IREAD)
+
+                edited_v1 = b"%PDF-1.7 EDITED V1 CONTENT" * 120
+                r1 = requests.post(
+                    f"{base}/api/upload?path=&name={url_encode(pdf_name)}",
+                    headers=headers,
+                    data=edited_v1,
+                    timeout=5.0,
+                )
+                self.assertEqual(r1.status_code, 201, r1.text)
+                with open(pdf_path, "rb") as f:
+                    self.assertEqual(f.read(), edited_v1)
+
+                # 2. Simulate Windows [WinError 5] Access is denied on os.replace -> must succeed via in-place fallback!
+                edited_v2 = b"%PDF-1.7 EDITED V2 SHORTER"
+                with mock.patch("pocketcloud_server_core.os.replace", side_effect=PermissionError("[WinError 5] Access is denied")), \
+                     mock.patch("pocketcloud_server_core.time.sleep", return_value=None):
+                    r2 = requests.post(
+                        f"{base}/api/upload?path=&name={url_encode(pdf_name)}",
+                        headers=headers,
+                        data=edited_v2,
+                        timeout=5.0,
+                    )
+                self.assertEqual(r2.status_code, 201, r2.text)
+                with open(pdf_path, "rb") as f:
+                    self.assertEqual(f.read(), edited_v2)
+                # Ensure no orphan .pctmp_ files remain
+                leftovers = [n for n in os.listdir(tmp) if ".pctmp_" in n]
+                self.assertEqual(leftovers, [])
+
+                # 3. Delete a read-only file cleanly
+                os.chmod(pdf_path, stat.S_IREAD)
+                r3 = requests.delete(f"{base}/api/file?path={url_encode(pdf_name)}", headers=headers, timeout=5.0)
+                self.assertEqual(r3.status_code, 200, r3.text)
+                self.assertFalse(os.path.exists(pdf_path))
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
