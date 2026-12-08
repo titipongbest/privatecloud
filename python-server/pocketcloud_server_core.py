@@ -1177,7 +1177,24 @@ class CloudRequestHandler:
                     return self._json_response(404, "Not Found", {"ok": False, "message": f"ไม่พบโฟลเดอร์: {safe_path}"})
                 q = (qparams.get("q") or "").strip().lower()
                 matched = [it for it in sorted_items if q in it["name"].lower()] if q else sorted_items
-                total = len(matched)
+                sort_key = (qparams.get("sort") or "").strip().lower()
+                if sort_key == "name_desc":
+                    dirs = [it for it in matched if it["isDirectory"]]
+                    files = [it for it in matched if not it["isDirectory"]]
+                    dirs.sort(key=lambda it: it["name"].lower(), reverse=True)
+                    files.sort(key=lambda it: it["name"].lower(), reverse=True)
+                    ordered = dirs + files
+                elif sort_key == "date_desc":
+                    ordered = sorted(matched, key=lambda it: (0 if it["isDirectory"] else 1, -int(it["lastModified"]), it["name"].lower()))
+                elif sort_key == "date_asc":
+                    ordered = sorted(matched, key=lambda it: (0 if it["isDirectory"] else 1, int(it["lastModified"]), it["name"].lower()))
+                elif sort_key == "size_desc":
+                    ordered = sorted(matched, key=lambda it: (0 if it["isDirectory"] else 1, -int(it["size"]), it["name"].lower()))
+                elif sort_key == "size_asc":
+                    ordered = sorted(matched, key=lambda it: (0 if it["isDirectory"] else 1, int(it["size"]), it["name"].lower()))
+                else:
+                    ordered = matched
+                total = len(ordered)
                 try:
                     offset = max(0, min(total, int(qparams.get("offset") or "0")))
                 except ValueError:
@@ -1187,11 +1204,11 @@ class CloudRequestHandler:
                 except ValueError:
                     limit = 0
                 if limit > 0:
-                    page_items = matched[offset : min(offset + limit, total)]
+                    page_items = ordered[offset : min(offset + limit, total)]
                 elif offset > 0:
-                    page_items = matched[offset:]
+                    page_items = ordered[offset:]
                 else:
-                    page_items = matched
+                    page_items = ordered
                 has_more = limit > 0 and (offset + len(page_items)) < total
                 if offset == 0:
                     self.on_log(f"เปิดดูโฟลเดอร์ /{safe_path} ({total} รายการ)")

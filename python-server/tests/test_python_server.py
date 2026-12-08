@@ -175,6 +175,30 @@ class PocketCloudPythonServerTest(unittest.TestCase):
                 self.assertEqual(r_search.json()["total"], 1)
                 self.assertEqual(r_search.json()["items"][0]["name"], "item_059.txt")
 
+                # 3b. Sort query parameter on /api/files
+                r_sort_desc = sess.get(f"{base}/api/files?path=Many&offset=0&limit=5&sort=name_desc", headers=headers, timeout=3.0)
+                self.assertEqual(r_sort_desc.status_code, 200)
+                self.assertEqual([it["name"] for it in r_sort_desc.json()["items"][:2]], ["item_059.txt", "item_058.txt"])
+
+                sort_dir = os.path.join(root_dir, "SortBox")
+                os.makedirs(os.path.join(sort_dir, "sub_a"), exist_ok=True)
+                p_small = os.path.join(sort_dir, "small_new.txt")
+                p_big = os.path.join(sort_dir, "big_old.txt")
+                with open(p_small, "wb") as f:
+                    f.write(b"a" * 10)
+                with open(p_big, "wb") as f:
+                    f.write(b"b" * 500)
+                os.utime(p_big, (1000, 1000))
+                os.utime(p_small, (5000, 5000))
+
+                r_size = sess.get(f"{base}/api/files?path=SortBox&sort=size_desc", headers=headers, timeout=3.0)
+                self.assertEqual(r_size.status_code, 200)
+                self.assertEqual([it["name"] for it in r_size.json()["items"]], ["sub_a", "big_old.txt", "small_new.txt"])
+
+                r_date = sess.get(f"{base}/api/files?path=SortBox&sort=date_desc", headers=headers, timeout=3.0)
+                self.assertEqual(r_date.status_code, 200)
+                self.assertEqual([it["name"] for it in r_date.json()["items"]], ["sub_a", "small_new.txt", "big_old.txt"])
+
                 # 4. Create folder + chunked upload with Thai & '+' filename
                 r_mk = sess.post(f"{base}/api/mkdir?path=&name=Docs", headers=headers, timeout=3.0)
                 self.assertEqual(r_mk.status_code, 201)

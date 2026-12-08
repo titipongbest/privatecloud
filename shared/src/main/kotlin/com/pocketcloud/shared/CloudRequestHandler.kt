@@ -104,6 +104,37 @@ class CloudRequestHandler(
         return sorted
     }
 
+    private fun applySortOrder(items: List<CloudItem>, sortKey: String): List<CloudItem> {
+        if (sortKey.isBlank() || sortKey == "name_asc" || items.size <= 1) return items
+        return when (sortKey) {
+            "name_desc" -> items.sortedWith(
+                compareByDescending<CloudItem> { it.isDirectory }
+                    .thenByDescending { it.name.lowercase() }
+            )
+            "date_desc" -> items.sortedWith(
+                compareByDescending<CloudItem> { it.isDirectory }
+                    .thenByDescending { it.lastModified }
+                    .thenBy { it.name.lowercase() }
+            )
+            "date_asc" -> items.sortedWith(
+                compareByDescending<CloudItem> { it.isDirectory }
+                    .thenBy { it.lastModified }
+                    .thenBy { it.name.lowercase() }
+            )
+            "size_desc" -> items.sortedWith(
+                compareByDescending<CloudItem> { it.isDirectory }
+                    .thenByDescending { it.size }
+                    .thenBy { it.name.lowercase() }
+            )
+            "size_asc" -> items.sortedWith(
+                compareByDescending<CloudItem> { it.isDirectory }
+                    .thenBy { it.size }
+                    .thenBy { it.name.lowercase() }
+            )
+            else -> items
+        }
+    }
+
     private data class FailureTracker(
         var failCount: Int = 0,
         var windowStartMs: Long = 0L,
@@ -233,16 +264,18 @@ class CloudRequestHandler(
                     } else {
                         sorted.filter { it.name.contains(q, ignoreCase = true) }
                     }
-                    val total = matched.size
+                    val sortKey = queryParams["sort"]?.trim()?.lowercase().orEmpty()
+                    val ordered = applySortOrder(matched, sortKey)
+                    val total = ordered.size
                     val offset = (queryParams["offset"]?.toIntOrNull() ?: 0).coerceIn(0, total)
                     val limit = (queryParams["limit"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
                     val pageItems = if (limit > 0) {
                         val end = (offset + limit).coerceAtMost(total)
-                        matched.subList(offset, end)
+                        ordered.subList(offset, end)
                     } else if (offset > 0) {
-                        matched.subList(offset, total)
+                        ordered.subList(offset, total)
                     } else {
-                        matched
+                        ordered
                     }
                     val hasMore = limit > 0 && (offset + pageItems.size) < total
                     val resp = FileListResponse(

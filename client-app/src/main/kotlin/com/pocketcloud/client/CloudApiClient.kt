@@ -188,6 +188,7 @@ class CloudApiClient(
         offset: Int = 0,
         limit: Int = 0,
         query: String = "",
+        sort: String = "",
         forceRefresh: Boolean = false
     ): FileListResponse = withContext(Dispatchers.IO) {
         val encoded = CloudProtocol.urlEncode(relativePath)
@@ -196,6 +197,7 @@ class CloudApiClient(
             if (offset > 0) append("&offset=").append(offset)
             if (limit > 0) append("&limit=").append(limit)
             if (query.isNotBlank()) append("&q=").append(CloudProtocol.urlEncode(query.trim()))
+            if (sort.isNotBlank() && sort != "name_asc") append("&sort=").append(CloudProtocol.urlEncode(sort))
             if (forceRefresh) append("&refresh=1")
         }
         val req = requestBuilder(url).get().build()

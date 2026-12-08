@@ -187,19 +187,21 @@ jobs:
           cat <<EOF > release_notes.md
           ## PocketCloud ${TAG}
 
-          ### มีอะไรใหม่ใน ${TAG} (แก้ปัญหาบันทึกทับไฟล์ PDF / `[WinError 5] Access is denied` บน Windows PC Server)
-          - **แก้ไขข้อผิดพลาด `[WinError 5] Access is denied` ตอนแก้ไข/บันทึกทับไฟล์บน `PocketCloud-Server-Windows.exe`**:
-            - ปลดสถานะ Read-Only ของไฟล์ปลายทางอัตโนมัติก่อนเขียนทับ
-            - เพิ่มระบบ Retry อัตโนมัติเมื่อ Windows Defender / แฮนเดิลอ่านไฟล์กำลังปล่อยล็อก
-            - เพิ่มระบบ **In-Place Overwrite Fallback** (เขียนทับและตัดขนาดไฟล์ตรง ๆ) กรณีที่ Windows บล็อก `MoveFileExW` / `os.replace` ทำให้แก้ไขและบันทึกไฟล์ PDF จากมือถือกลับเข้า PC ได้ลื่นไหลไม่ติด `WinError 5`
-            - ซ่อนไฟล์ชั่วคราว `.pctmp_*` ไม่ให้โผล่ระหว่างอัปโหลด และรองรับการเปลี่ยนชื่อ/ลบไฟล์ Read-Only บน Windows
-          - **รวมฟีเจอร์ทั้งหมดจาก v1.6.0 ครบถ้วน**: Windows PC Server `.exe` ครบทุกฟังก์ชันเหมือนมือถือ, ตั้งขนาดแคชไฟล์ร่วมกับ BestSpace (v1.5.1), ความปลอดภัยระดับจัดเต็ม Direct HTTPS TLS 1.3/1.2 + SHA-256 Pinning + Cloud ID E2EE PFS (v1.5.0)
+          ### มีอะไรใหม่ใน ${TAG} (เปลี่ยนปุ่มเลือกหลายรายการบนแถบด้านบนเป็นปุ่มเรียงลำดับ Sort)
+          - **แอป Client (Android)**:
+            - นำปุ่ม Multi-Select บนแถบด้านบนออก เปลี่ยนมาใช้การ **กดค้างที่ไฟล์/โฟลเดอร์** เพื่อเข้าโหมดเลือกหลายรายการแทน
+            - แทนที่ด้วยปุ่ม **เรียงลำดับ (Sort)** พร้อมเมนูเลือกได้ 6 รูปแบบ (จำค่าอัตโนมัติ):
+              - ชื่อ (A → Z) / ชื่อ (Z → A)
+              - ล่าสุด → เก่าสุด / เก่าสุด → ล่าสุด
+              - ขนาดใหญ่ → เล็ก / ขนาดเล็ก → ใหญ่
+          - **รองรับการเรียงลำดับจากฝั่ง Server (`&sort=`)** ทั้ง Android Server และ Windows PC Server ทำให้โฟลเดอร์ขนาดใหญ่ที่แบ่งหน้า (Pagination) เรียงลำดับได้แม่นยำตั้งแต่หน้าแรก
+          - **รวมการแก้ไขและฟีเจอร์ทั้งหมดจากรุ่นก่อนครบถ้วน**: แก้ `[WinError 5]` ตอนบันทึกทับ PDF บน Windows PC Server (v1.6.1), Windows PC Server `.exe` (v1.6.0), แคชไฟล์ร่วมกับ BestSpace (v1.5.1), ความปลอดภัย HTTPS TLS + SHA-256 Pinning + Cloud ID E2EE PFS (v1.5.0)
 
           ### ไฟล์ดาวน์โหลด
-          - **PocketCloud-Server-Windows.exe** — โปรแกรม **Server สำหรับ Windows PC** (อัปเดตแก้ `[WinError 5]` ตอนบันทึกทับไฟล์ PDF/เอกสารแล้ว)
-          - **PocketCloud-Client-Windows.exe** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว)
-          - **PocketCloud-Server-${TAG}.apk** — แอป Server สำหรับมือถือ Android (Android 8.0+)
           - **PocketCloud-Client-${TAG}.apk** — แอป Client สำหรับมือถือ Android + เชื่อมเข้า BestSpace / แอป Files (Android 8.0+)
+          - **PocketCloud-Server-${TAG}.apk** — แอป Server สำหรับมือถือ Android (Android 8.0+)
+          - **PocketCloud-Server-Windows.exe** — โปรแกรม Server สำหรับ Windows PC (ไฟล์เดียว)
+          - **PocketCloud-Client-Windows.exe** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว)
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

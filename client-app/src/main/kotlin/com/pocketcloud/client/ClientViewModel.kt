@@ -48,6 +48,42 @@ import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
+enum class FileSortOption(val apiValue: String, val label: String) {
+    NAME_ASC("name_asc", "ชื่อ (A → Z)"),
+    NAME_DESC("name_desc", "ชื่อ (Z → A)"),
+    DATE_DESC("date_desc", "ล่าสุด → เก่าสุด"),
+    DATE_ASC("date_asc", "เก่าสุด → ล่าสุด"),
+    SIZE_DESC("size_desc", "ขนาดใหญ่ → เล็ก"),
+    SIZE_ASC("size_asc", "ขนาดเล็ก → ใหญ่");
+
+    fun sortItems(items: List<CloudItem>): List<CloudItem> {
+        if (items.size <= 1) return items
+        val comparator: Comparator<CloudItem> = when (this) {
+            NAME_ASC -> compareBy<CloudItem>({ !it.isDirectory }, { it.name.lowercase() })
+            NAME_DESC -> compareBy<CloudItem> { !it.isDirectory }
+                .thenByDescending { it.name.lowercase() }
+            DATE_DESC -> compareBy<CloudItem> { !it.isDirectory }
+                .thenByDescending { it.lastModified }
+                .thenBy { it.name.lowercase() }
+            DATE_ASC -> compareBy<CloudItem> { !it.isDirectory }
+                .thenBy { it.lastModified }
+                .thenBy { it.name.lowercase() }
+            SIZE_DESC -> compareBy<CloudItem> { !it.isDirectory }
+                .thenByDescending { it.size }
+                .thenBy { it.name.lowercase() }
+            SIZE_ASC -> compareBy<CloudItem> { !it.isDirectory }
+                .thenBy { it.size }
+                .thenBy { it.name.lowercase() }
+        }
+        return items.sortedWith(comparator)
+    }
+
+    companion object {
+        fun fromApiValue(raw: String?): FileSortOption =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) } ?: NAME_ASC
+    }
+}
+
 data class ClientUiState(
     val addressInput: String = "",
     val pinInput: String = "",
@@ -77,7 +113,8 @@ data class ClientUiState(
     val streamingUrl: String = "",
     val streamRetryNonce: Int = 0,
     val thumbnailEpoch: Int = 0,
-    val cacheStats: CloudCacheStats = CloudCacheStats()
+    val cacheStats: CloudCacheStats = CloudCacheStats(),
+    val sortOption: FileSortOption = FileSortOption.NAME_ASC
 )
 
 class ClientViewModel(application: Application) : AndroidViewModel(application) {
@@ -85,6 +122,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     companion object {
         private const val PAGE_INITIAL_LIMIT = 150
         private const val PAGE_MORE_LIMIT = 300
+        private const val PREFS_NAME = "pocketcloud_client_prefs"
+        private const val KEY_FILE_SORT_OPTION = "file_sort_option_v1"
     }
 
     private data class ConnectionSpec(
@@ -103,6 +142,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     private val appContext = application.applicationContext
+    private val clientPrefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val savedStore = SavedServersStore(appContext)
     val discoveryManager = NsdDiscoveryManager(appContext)
 
@@ -140,16 +180,34 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     init {
         val saved = savedStore.loadAll()
         val preferred = savedStore.getAutoConnectServer() ?: saved.firstOrNull()
+        val savedSort = FileSortOption.fromApiValue(clientPrefs.getString(KEY_FILE_SORT_OPTION, null))
         _state.update {
             it.copy(
                 savedServers = saved,
                 addressInput = preferred?.address.orEmpty(),
-                pinInput = preferred?.pin.orEmpty()
+                pinInput = preferred?.pin.orEmpty(),
+                sortOption = savedSort
             )
         }
         registerNetworkMonitor()
         discoveryManager.startDiscovery()
         refreshCacheStats()
+    }
+
+    fun setSortOption(option: FileSortOption) {
+        if (_state.value.sortOption == option) return
+        clientPrefs.edit().putString(KEY_FILE_SORT_OPTION, option.apiValue).apply()
+        dirCache.clear()
+        _state.update { cur ->
+            cur.copy(
+                sortOption = option,
+                items = option.sortItems(cur.items),
+                searchResults = cur.searchResults?.let { option.sortItems(it) }
+            )
+        }
+        if (_state.value.isConnected) {
+            loadDirectory(_state.value.currentPath, forceRefresh = false)
+        }
     }
 
     fun activeRootId(): String {
@@ -731,8 +789,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun dirDiskFile(path: String): File {
-        val rawKey = "${serverScopeKey()}|$path"
+    private fun dirDiskFile(path: String, sortOption: FileSortOption = _state.value.sortOption): File {
+        val rawKey = "${serverScopeKey()}|${sortOption.apiValue}|$path"
         val digest = MessageDigest.getInstance("SHA-256").digest(rawKey.toByteArray(Charsets.UTF_8))
         val hex = buildString(32) {
             for (i in 0 until 16) {
@@ -744,15 +802,21 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         return File(dirDiskDir, "$hex.json")
     }
 
-    private fun readDirDiskCache(path: String): CachedDirectory? = runCatching {
-        val f = dirDiskFile(path)
+    private fun readDirDiskCache(path: String, sortOption: FileSortOption): CachedDirectory? = runCatching {
+        val f = dirDiskFile(path, sortOption)
         if (!f.isFile || f.length() <= 0L) return@runCatching null
         val parsed = CloudProtocol.json.decodeFromString<FileListResponse>(f.readText(Charsets.UTF_8))
         val total = if (parsed.total >= 0) parsed.total else parsed.items.size
-        CachedDirectory(parsed.items, total, parsed.hasMore, f.lastModified())
+        CachedDirectory(sortOption.sortItems(parsed.items), total, parsed.hasMore, f.lastModified())
     }.getOrNull()
 
-    private fun writeDirDiskCache(path: String, items: List<CloudItem>, total: Int, hasMore: Boolean) {
+    private fun writeDirDiskCache(
+        path: String,
+        sortOption: FileSortOption,
+        items: List<CloudItem>,
+        total: Int,
+        hasMore: Boolean
+    ) {
         runCatching {
             val capped = if (items.size > PAGE_INITIAL_LIMIT) items.take(PAGE_INITIAL_LIMIT) else items
             val payload = FileListResponse(
@@ -762,7 +826,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 offset = 0,
                 hasMore = hasMore || items.size > capped.size
             )
-            dirDiskFile(path).writeText(CloudProtocol.json.encodeToString(payload), Charsets.UTF_8)
+            dirDiskFile(path, sortOption).writeText(CloudProtocol.json.encodeToString(payload), Charsets.UTF_8)
             val files = dirDiskDir.listFiles()
             if (files != null && files.size > 40) {
                 files.sortedBy { it.lastModified() }.take(files.size - 30).forEach { it.delete() }
@@ -781,7 +845,9 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     private fun invalidateDirectoryCache(path: String) {
         val clean = path.trim('/')
         dirCache.remove(clean)
-        runCatching { dirDiskFile(clean).delete() }
+        for (opt in FileSortOption.entries) {
+            runCatching { dirDiskFile(clean, opt).delete() }
+        }
         val prefix = if (clean.isEmpty()) "" else "$clean/"
         if (prefix.isNotEmpty()) {
             val iter = dirCache.keys.iterator()
@@ -794,6 +860,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     fun loadDirectory(path: String, forceRefresh: Boolean = false) {
         if (!_state.value.isConnected) return
         val cleanPath = path.trim('/')
+        val activeSort = _state.value.sortOption
         loadDirJob?.cancel()
         loadMoreJob?.cancel()
         searchJob?.cancel()
@@ -841,11 +908,11 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             // ถ้าไม่มีใน RAM ให้ลองอ่านแคชหน้าแรกจากดิสก์ก่อน (< 15ms) จะได้ไม่เห็นหน้าหมุนว่างเปล่าตอนเปิดแอปใหม่
             var hadWarmCache = cached != null
             if (!forceRefresh && !hadWarmCache) {
-                val diskCached = withContext(Dispatchers.IO) { readDirDiskCache(cleanPath) }
-                if (diskCached != null && isActive && _state.value.currentPath.trim('/') == cleanPath) {
+                val diskCached = withContext(Dispatchers.IO) { readDirDiskCache(cleanPath, activeSort) }
+                if (diskCached != null && isActive && _state.value.currentPath.trim('/') == cleanPath && _state.value.sortOption == activeSort) {
                     hadWarmCache = true
                     _state.update { cur ->
-                        if (cur.currentPath.trim('/') != cleanPath) return@update cur
+                        if (cur.currentPath.trim('/') != cleanPath || cur.sortOption != activeSort) return@update cur
                         cur.copy(
                             items = diskCached.items,
                             totalItemCount = diskCached.total,
@@ -861,26 +928,30 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                         relativePath = cleanPath,
                         offset = 0,
                         limit = PAGE_INITIAL_LIMIT,
-                        forceRefresh = forceRefresh
+                        forceRefresh = forceRefresh,
+                        sort = activeSort.apiValue
                     )
                 }
             }
                 .onSuccess { resp ->
+                    if (_state.value.sortOption != activeSort) return@onSuccess
                     val normalized = resp.path.trim('/')
                     val total = if (resp.total >= 0) resp.total else resp.items.size
-                    putDirCache(normalized, resp.items, total, resp.hasMore)
+                    val sortedItems = activeSort.sortItems(resp.items)
+                    putDirCache(normalized, sortedItems, total, resp.hasMore)
                     withContext(Dispatchers.IO) {
-                        writeDirDiskCache(normalized, resp.items, total, resp.hasMore)
+                        writeDirDiskCache(normalized, activeSort, sortedItems, total, resp.hasMore)
                     }
                     _state.update { cur ->
+                        if (cur.sortOption != activeSort) return@update cur
                         if (cur.currentPath.trim('/') != cleanPath && cur.currentPath.trim('/') != normalized) {
                             return@update cur
                         }
-                        val unchanged = hadWarmCache && cur.items == resp.items &&
+                        val unchanged = hadWarmCache && cur.items == sortedItems &&
                             cur.totalItemCount == total && cur.hasMoreItems == resp.hasMore
                         cur.copy(
                             currentPath = normalized,
-                            items = if (unchanged) cur.items else resp.items,
+                            items = if (unchanged) cur.items else sortedItems,
                             totalItemCount = total,
                             hasMoreItems = resp.hasMore,
                             isLoadingMore = false,
@@ -910,6 +981,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         val snap = _state.value
         if (!snap.isConnected || !snap.hasMoreItems || snap.isLoadingMore || snap.isLoadingFiles) return
         val targetPath = snap.currentPath.trim('/')
+        val activeSort = snap.sortOption
         val nextOffset = snap.items.size
         loadMoreJob?.cancel()
         loadMoreJob = viewModelScope.launch {
@@ -919,13 +991,14 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                     client.listFiles(
                         relativePath = targetPath,
                         offset = nextOffset,
-                        limit = PAGE_MORE_LIMIT
+                        limit = PAGE_MORE_LIMIT,
+                        sort = activeSort.apiValue
                     )
                 }
             }
                 .onSuccess { resp ->
                     _state.update { cur ->
-                        if (cur.currentPath.trim('/') != targetPath) return@update cur
+                        if (cur.currentPath.trim('/') != targetPath || cur.sortOption != activeSort) return@update cur
                         val seen = cur.items.mapTo(HashSet(cur.items.size + resp.items.size)) { it.path }
                         val merged = ArrayList<CloudItem>(cur.items.size + resp.items.size).apply {
                             addAll(cur.items)
@@ -963,6 +1036,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val targetPath = snap.currentPath.trim('/')
+        val activeSort = snap.sortOption
         searchJob = viewModelScope.launch {
             delay(250L)
             _state.update { it.copy(isSearchingRemote = true) }
@@ -972,14 +1046,15 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                         relativePath = targetPath,
                         offset = 0,
                         limit = 300,
-                        query = cleanQ
+                        query = cleanQ,
+                        sort = activeSort.apiValue
                     )
                 }
             }
                 .onSuccess { resp ->
                     _state.update { cur ->
-                        if (cur.currentPath.trim('/') != targetPath) return@update cur
-                        cur.copy(searchResults = resp.items, isSearchingRemote = false)
+                        if (cur.currentPath.trim('/') != targetPath || cur.sortOption != activeSort) return@update cur
+                        cur.copy(searchResults = activeSort.sortItems(resp.items), isSearchingRemote = false)
                     }
                 }
                 .onFailure { e ->

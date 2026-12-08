@@ -229,6 +229,8 @@ class MainActivity : ComponentActivity() {
                             thumbnailEpoch = state.thumbnailEpoch,
                             errorMessage = state.browserError,
                             transferProgress = state.transferProgress,
+                            sortOption = state.sortOption,
+                            onSortOptionChange = { viewModel.setSortOption(it) },
                             onGetCachedThumbnail = { path, lastModified -> viewModel.getCachedThumbnail(path, lastModified) },
                             onLoadThumbnail = { path, lastModified -> viewModel.fetchThumbnail(path, lastModified) },
                             onLoadMore = { viewModel.loadMoreItems() },

@@ -30,10 +30,11 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
@@ -93,6 +94,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocketcloud.client.FileSortOption
 import com.pocketcloud.shared.CloudItem
 import com.pocketcloud.shared.CloudProtocol
 import com.pocketcloud.shared.ServerInfo
@@ -128,6 +130,8 @@ fun FileBrowserScreen(
     thumbnailEpoch: Int,
     errorMessage: String?,
     transferProgress: TransferProgress?,
+    sortOption: FileSortOption = FileSortOption.NAME_ASC,
+    onSortOptionChange: (FileSortOption) -> Unit = {},
     onGetCachedThumbnail: (String, Long) -> Bitmap? = { _, _ -> null },
     onLoadThumbnail: suspend (String, Long) -> Bitmap?,
     onLoadMore: () -> Unit = {},
@@ -152,6 +156,7 @@ fun FileBrowserScreen(
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
     var showAddMenu by remember { mutableStateOf(false) }
     var showMkdirDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
@@ -177,6 +182,12 @@ fun FileBrowserScreen(
         }
     }
 
+    LaunchedEffect(sortOption) {
+        if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+            listState.scrollToItem(0)
+        }
+    }
+
     LaunchedEffect(searchQuery) {
         onSearchQueryChange(searchQuery)
     }
@@ -189,14 +200,19 @@ fun FileBrowserScreen(
         }
     }
 
-    val filteredItems by produceState(initialValue = items, items, searchQuery, remoteSearchResults) {
-        value = when {
+    val filteredItems by produceState(initialValue = items, items, searchQuery, remoteSearchResults, sortOption) {
+        val base = when {
             searchQuery.isBlank() -> items
             remoteSearchResults != null -> remoteSearchResults
             items.size <= 500 -> items.filter { it.name.contains(searchQuery, ignoreCase = true) }
             else -> withContext(Dispatchers.Default) {
                 items.filter { it.name.contains(searchQuery, ignoreCase = true) }
             }
+        }
+        value = if (base.size <= 500) {
+            sortOption.sortItems(base)
+        } else {
+            withContext(Dispatchers.Default) { sortOption.sortItems(base) }
         }
     }
 
@@ -295,9 +311,47 @@ fun FileBrowserScreen(
                         }
                     },
                     actions = {
-                        if (filteredItems.isNotEmpty()) {
-                            IconButton(onClick = { selectionMode = true }) {
-                                Icon(Icons.Rounded.Checklist, contentDescription = "เลือกหลายรายการ")
+                        Box {
+                            IconButton(onClick = { showSortMenu = true }) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.Sort,
+                                    contentDescription = "เรียงลำดับ",
+                                    tint = if (sortOption != FileSortOption.NAME_ASC) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showSortMenu,
+                                onDismissRequest = { showSortMenu = false }
+                            ) {
+                                FileSortOption.entries.forEach { option ->
+                                    val selected = option == sortOption
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = option.label,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        } else null,
+                                        onClick = {
+                                            showSortMenu = false
+                                            onSortOptionChange(option)
+                                        }
+                                    )
+                                }
                             }
                         }
                         IconButton(

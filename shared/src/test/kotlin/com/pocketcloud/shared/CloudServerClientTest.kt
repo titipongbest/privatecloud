@@ -733,4 +733,34 @@ class CloudServerClientTest {
             CloudCrypto.decryptAesGcm(serverKey1, ct, "pc/v1/s/sess-001/s2c".toByteArray())
         }
     }
+
+    @Test
+    fun `api files supports sort query parameter with directories first`() {
+        val sortDir = File(tempRoot, "SortBox").apply { mkdirs() }
+        File(sortDir, "z_folder").apply { mkdirs(); setLastModified(1_000_000L) }
+        File(sortDir, "a_folder").apply { mkdirs(); setLastModified(2_000_000L) }
+        File(sortDir, "alpha.txt").apply { writeBytes(ByteArray(100)); setLastModified(3_000_000L) }
+        File(sortDir, "beta.txt").apply { writeBytes(ByteArray(500)); setLastModified(1_500_000L) }
+        File(sortDir, "gamma.txt").apply { writeBytes(ByteArray(20)); setLastModified(5_000_000L) }
+
+        fun listSorted(sort: String): List<String> {
+            client.newCall(
+                Request.Builder()
+                    .url("${baseUrl()}/api/files?path=SortBox&sort=$sort")
+                    .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val parsed = CloudProtocol.json.decodeFromString<FileListResponse>(resp.body!!.string())
+                return parsed.items.map { it.name }
+            }
+        }
+
+        assertEquals(listOf("a_folder", "z_folder", "alpha.txt", "beta.txt", "gamma.txt"), listSorted("name_asc"))
+        assertEquals(listOf("z_folder", "a_folder", "gamma.txt", "beta.txt", "alpha.txt"), listSorted("name_desc"))
+        assertEquals(listOf("a_folder", "z_folder", "gamma.txt", "alpha.txt", "beta.txt"), listSorted("date_desc"))
+        assertEquals(listOf("z_folder", "a_folder", "beta.txt", "alpha.txt", "gamma.txt"), listSorted("date_asc"))
+        assertEquals(listOf("a_folder", "z_folder", "beta.txt", "alpha.txt", "gamma.txt"), listSorted("size_desc"))
+        assertEquals(listOf("a_folder", "z_folder", "gamma.txt", "alpha.txt", "beta.txt"), listSorted("size_asc"))
+    }
 }
