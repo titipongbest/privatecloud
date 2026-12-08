@@ -23,6 +23,8 @@ import qrcode
 from PIL import Image, ImageTk
 
 from pocketcloud_server_core import (
+    APP_CREDIT,
+    APP_VERSION,
     DEFAULT_PORT,
     ServerConfig,
     format_cloud_code_display,
@@ -39,7 +41,7 @@ from pocketcloud_server_net import PocketCloudServerController, ServerRuntimeSta
 class PocketCloudServerApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("PocketCloud Server (PC) — คลาวด์ส่วนตัวเข้ารหัสเต็มรูปแบบ")
+        self.root.title(f"PocketCloud Server (PC) v{APP_VERSION} — {APP_CREDIT}")
         self.root.geometry("980x760")
         self.root.minsize(820, 640)
         self.root.configure(bg="#F1F5F9")
@@ -310,6 +312,24 @@ class PocketCloudServerApp:
             wrap=tk.WORD,
         )
         self.log_box.pack(fill=tk.BOTH, expand=True)
+
+        # Bottom Footer Bar (Version & Credit)
+        footer = tk.Frame(self.root, bg="#E2E8F0", padx=14, pady=5)
+        footer.pack(fill=tk.X, side=tk.BOTTOM)
+        tk.Label(
+            footer,
+            text=f"PocketCloud Server (PC) v{APP_VERSION} • {APP_CREDIT}",
+            bg="#E2E8F0",
+            fg="#334155",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.RIGHT)
+        tk.Label(
+            footer,
+            text="Direct HTTPS (TLS 1.3/1.2) + Cloud ID (E2EE + PFS)",
+            bg="#E2E8F0",
+            fg="#64748B",
+            font=("Segoe UI", 8),
+        ).pack(side=tk.LEFT)
 
     # -----------------------------------------------------------------------
     # UI Actions

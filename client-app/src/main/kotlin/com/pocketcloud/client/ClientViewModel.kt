@@ -245,6 +245,20 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun setAutoClearOnDisconnect(enabled: Boolean, onToast: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            CloudFileCacheManager.setAutoClearOnDisconnect(appContext, enabled)
+            val stats = CloudFileCacheManager.getStats(appContext)
+            _state.update { it.copy(cacheStats = stats) }
+            val msg = if (enabled) {
+                "เปิดการล้างแคชอัตโนมัติตอนตัดการเชื่อมต่อแล้ว"
+            } else {
+                "ปิดการล้างแคชอัตโนมัติตอนตัดการเชื่อมต่อแล้ว"
+            }
+            withContext(Dispatchers.Main) { onToast(msg) }
+        }
+    }
+
     fun clearFileCache(onToast: (String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             CloudFileCacheManager.clearFileCache(appContext)
@@ -1881,6 +1895,14 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         dirCache.clear()
         inFlightThumbs.clear()
         savedStore.setAutoConnectServer(null)
+        if (CloudFileCacheManager.isAutoClearOnDisconnectEnabled(appContext)) {
+            thumbnailMemoryCache.evictAll()
+            viewModelScope.launch(Dispatchers.IO) {
+                CloudFileCacheManager.clearAllCaches(appContext)
+                val stats = CloudFileCacheManager.getStats(appContext)
+                _state.update { it.copy(cacheStats = stats) }
+            }
+        }
         val bridge = activeTunnelBridge
         val spec = activeConnectionSpec
         bridge?.setOnServerShutdownListener(null)

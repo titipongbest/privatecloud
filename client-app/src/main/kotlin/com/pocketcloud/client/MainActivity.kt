@@ -341,6 +341,11 @@ class MainActivity : ComponentActivity() {
                                 Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
                             }
                         },
+                        onToggleAutoClearOnDisconnect = { enabled ->
+                            viewModel.setAutoClearOnDisconnect(enabled) { msg ->
+                                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         onClearFileCache = {
                             viewModel.clearFileCache { msg ->
                                 Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()

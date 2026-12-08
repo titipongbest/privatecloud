@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Storage
@@ -24,6 +26,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -55,6 +58,7 @@ private val CACHE_PRESETS_MB = listOf(
 fun CacheSettingsDialog(
     stats: CloudCacheStats,
     onApplyMaxCacheMb: (Int) -> Unit,
+    onToggleAutoClearOnDisconnect: (Boolean) -> Unit = {},
     onClearFileCache: () -> Unit,
     onClearAllCaches: () -> Unit,
     onDismiss: () -> Unit
@@ -80,7 +84,10 @@ fun CacheSettingsDialog(
             Text("ตั้งค่าแคชไฟล์ (เปิดซ้ำไวขึ้น)", fontWeight = FontWeight.Bold)
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     text = "ไฟล์ รูป และวิดีโอที่เคยเปิดผ่านแอป PocketCloud หรือผ่าน BestSpace / แอป Files จะถูกเก็บแคชร่วมกันไว้ในเครื่อง เพื่อให้เปิดซ้ำรอบหน้าได้ทันที",
                     style = MaterialTheme.typography.bodySmall,
@@ -119,6 +126,32 @@ fun CacheSettingsDialog(
                         text = "ไฟล์เต็ม ${stats.cachedWholeFileCount} รายการ • บล็อกสตรีม ${stats.cachedBlockFileCount} ชิ้น • แคชรูปย่อ ${CloudProtocol.formatFileSize(stats.usedAuxCacheBytes)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                HorizontalDivider()
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "ล้างแคชอัตโนมัติตอนตัดการเชื่อมต่อ",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "ลบแคชไฟล์ รูปย่อ และรายชื่อโฟลเดอร์ทันทีเมื่อตัดการเชื่อมต่อหรือปิด Server",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = stats.autoClearOnDisconnect,
+                        onCheckedChange = onToggleAutoClearOnDisconnect
                     )
                 }
 

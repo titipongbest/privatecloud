@@ -10,6 +10,7 @@ import io
 import json
 import os
 import platform
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -21,6 +22,8 @@ from PIL import Image, ImageTk
 
 from pocketcloud_api import CloudApiClient, CloudItem, ServerInfo
 from pocketcloud_protocol import (
+    APP_CREDIT,
+    APP_VERSION,
     CloudAuthError,
     DiscoveredServer,
     LocalLoopbackHttpBridge,
@@ -111,7 +114,7 @@ def _open_with_os_default(file_path: str) -> None:
 class PocketCloudDesktopApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("PocketCloud Client — คลาวด์ส่วนตัวบนมือถือ")
+        self.root.title(f"PocketCloud Client v{APP_VERSION} — {APP_CREDIT}")
         self.root.geometry("1040x680")
         self.root.minsize(820, 560)
         self.root.configure(bg="#F8FAFC")
@@ -127,6 +130,7 @@ class PocketCloudDesktopApp:
         self.saved_servers: List[dict] = _load_saved_servers()
         self._scan_stop = threading.Event()
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
+        self.auto_clear_cache_var = tk.BooleanVar(value=True)
 
         self._setup_style()
         self._build_ui()
@@ -166,7 +170,7 @@ class PocketCloudDesktopApp:
 
         title_col = ttk.Frame(header)
         title_col.pack(side=tk.LEFT)
-        ttk.Label(title_col, text="PocketCloud Client (Windows / Python)", style="Title.TLabel").pack(anchor=tk.W)
+        ttk.Label(title_col, text=f"PocketCloud Client v{APP_VERSION}", style="Title.TLabel").pack(anchor=tk.W)
         local_ip = get_local_ipv4_address() or "-"
         self.header_sub = ttk.Label(
             title_col,
@@ -179,6 +183,13 @@ class PocketCloudDesktopApp:
             header, text="ตัดการเชื่อมต่อ", command=self.disconnect, state=tk.DISABLED
         )
         self.disconnect_btn.pack(side=tk.RIGHT, padx=(8, 0))
+
+        self.auto_clear_chk = ttk.Checkbutton(
+            header,
+            text="ล้างแคชเมื่อตัดการเชื่อมต่อ",
+            variable=self.auto_clear_cache_var,
+        )
+        self.auto_clear_chk.pack(side=tk.RIGHT, padx=(8, 4))
 
         self.conn_badge = ttk.Label(header, text="ยังไม่เชื่อมต่อ", style="Sub.TLabel")
         self.conn_badge.pack(side=tk.RIGHT, padx=8)
@@ -193,12 +204,17 @@ class PocketCloudDesktopApp:
         self._build_browser_view()
         self._show_connect_view()
 
-        # Bottom Status + Progress Bar
+        # Bottom Status + Progress Bar + Version/Credit
         bottom = ttk.Frame(self.root, padding=(12, 6))
         bottom.pack(fill=tk.X, side=tk.BOTTOM)
         self.status_var = tk.StringVar(value="พร้อมใช้งาน — สแกนหาเครื่อง Server อัตโนมัติหรือกรอกรหัส Cloud ID 6 หลัก")
         ttk.Label(bottom, textvariable=self.status_var, style="Sub.TLabel").pack(side=tk.LEFT)
-        self.progress = ttk.Progressbar(bottom, mode="determinate", length=220)
+        ttk.Label(
+            bottom,
+            text=f"v{APP_VERSION} • {APP_CREDIT}",
+            style="Sub.TLabel",
+        ).pack(side=tk.RIGHT, padx=(12, 0))
+        self.progress = ttk.Progressbar(bottom, mode="determinate", length=200)
         self.progress.pack(side=tk.RIGHT, padx=(10, 0))
 
     def _build_connect_view(self) -> None:
@@ -646,6 +662,15 @@ class PocketCloudDesktopApp:
         self.connect_error_var.set(msg)
         self.status_var.set("เชื่อมต่อไม่สำเร็จ")
 
+    @staticmethod
+    def _clear_local_temp_cache() -> None:
+        cache_dir = os.path.join(tempfile.gettempdir(), "pocketcloud_cache")
+        if os.path.isdir(cache_dir):
+            try:
+                shutil.rmtree(cache_dir, ignore_errors=True)
+            except Exception:
+                pass
+
     def disconnect(self, remote_notice: Optional[str] = None) -> None:
         ev = getattr(self, "_event_stop", None)
         if ev is not None:
@@ -656,13 +681,20 @@ class PocketCloudDesktopApp:
         if self.tunnel_bridge:
             self.tunnel_bridge.close()
             self.tunnel_bridge = None
+        if self.auto_clear_cache_var.get():
+            threading.Thread(target=self._clear_local_temp_cache, daemon=True).start()
         self.server_info = None
         self.all_items.clear()
         self.current_path = ""
         self._clear_preview()
         self._show_connect_view()
         self.connect_error_var.set(remote_notice or "")
-        self.status_var.set(remote_notice or "ตัดการเชื่อมต่อแล้ว")
+        if remote_notice:
+            self.status_var.set(remote_notice)
+        elif self.auto_clear_cache_var.get():
+            self.status_var.set("ตัดการเชื่อมต่อและล้างแคชชั่วคราวแล้ว")
+        else:
+            self.status_var.set("ตัดการเชื่อมต่อแล้ว")
 
     # ------------------------------------------------------------------
     # File Browser Actions
@@ -976,10 +1008,15 @@ class PocketCloudDesktopApp:
 
     def _on_close(self) -> None:
         self._scan_stop.set()
+        ev = getattr(self, "_event_stop", None)
+        if ev is not None:
+            ev.set()
         if self.api_client:
             self.api_client.close()
         if self.tunnel_bridge:
             self.tunnel_bridge.close()
+        if self.auto_clear_cache_var.get():
+            self._clear_local_temp_cache()
         self.root.destroy()
 
 

@@ -16,7 +16,8 @@ data class CloudCacheStats(
     val maxFileCacheBytes: Long = CloudFileCacheManager.DEFAULT_MAX_CACHE_MB * 1024L * 1024L,
     val maxFileCacheMb: Int = CloudFileCacheManager.DEFAULT_MAX_CACHE_MB,
     val cachedWholeFileCount: Int = 0,
-    val cachedBlockFileCount: Int = 0
+    val cachedBlockFileCount: Int = 0,
+    val autoClearOnDisconnect: Boolean = true
 )
 
 /**
@@ -35,6 +36,7 @@ object CloudFileCacheManager {
 
     private const val PREFS_NAME = "pocketcloud_cache_prefs"
     private const val KEY_MAX_CACHE_MB = "max_file_cache_mb_v1"
+    private const val KEY_AUTO_CLEAR_ON_DISCONNECT = "auto_clear_cache_on_disconnect_v1"
 
     private const val ROOT_DIR_NAME = "pocketcloud_file_cache"
     private const val FILES_DIR_NAME = "files"
@@ -71,6 +73,13 @@ object CloudFileCacheManager {
         getMaxCacheMb(context).toLong() * 1024L * 1024L
 
     fun isEnabled(context: Context): Boolean = getMaxCacheMb(context) > 0
+
+    fun isAutoClearOnDisconnectEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_CLEAR_ON_DISCONNECT, true)
+
+    fun setAutoClearOnDisconnect(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_CLEAR_ON_DISCONNECT, enabled).apply()
+    }
 
     fun setMaxCacheMb(context: Context, mb: Int) {
         val clamped = mb.coerceIn(0, MAX_ALLOWED_CACHE_MB)
@@ -456,7 +465,8 @@ object CloudFileCacheManager {
             maxFileCacheBytes = maxMb.toLong() * 1024L * 1024L,
             maxFileCacheMb = maxMb,
             cachedWholeFileCount = validWhole.size,
-            cachedBlockFileCount = validBlocks.size
+            cachedBlockFileCount = validBlocks.size,
+            autoClearOnDisconnect = isAutoClearOnDisconnectEnabled(appCtx)
         )
     }
 

@@ -34,7 +34,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-PROTOCOL_VERSION = "1.4"
+APP_VERSION = "1.6.6"
+APP_CREDIT = "By NorthXbar"
+PROTOCOL_VERSION = "1.6"
 HEADER_TOKEN = "X-Cloud-Token"
 DEFAULT_PORT = 8080
 DISCOVERY_UDP_PORT = 45678

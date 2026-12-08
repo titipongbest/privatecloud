@@ -142,12 +142,29 @@ fun ServerScreen(
         if (connectionLink.isNotBlank()) QrCodeGenerator.generate(connectionLink, 460) else null
     }
 
+    val appVersion = remember(context) {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty().ifBlank { "1.6.6" }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Column {
-                        Text("PocketCloud Server", fontWeight = FontWeight.Bold)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("PocketCloud Server", fontWeight = FontWeight.Bold)
+                            Text(
+                                text = "v$appVersion",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                         Text(
                             "เปลี่ยนโฟลเดอร์ในมือถือเป็นคลาวด์ส่วนตัว",
                             style = MaterialTheme.typography.labelSmall,
@@ -803,7 +820,17 @@ fun ServerScreen(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "PocketCloud Server v$appVersion • By NorthXbar",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+            Spacer(Modifier.height(8.dp))
         }
     }
 }

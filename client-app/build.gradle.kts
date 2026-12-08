@@ -13,8 +13,8 @@ android {
         applicationId = "com.pocketcloud.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "1.6.5"
+        versionCode = 21
+        versionName = "1.6.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

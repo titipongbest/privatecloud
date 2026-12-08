@@ -207,24 +207,26 @@ jobs:
 
           cp "$SERVER_APK" "release-out/PocketCloud-Server-${TAG}.apk"
           cp "$CLIENT_APK" "release-out/PocketCloud-Client-${TAG}.apk"
-          cp "$WIN_CLIENT_EXE" "release-out/PocketCloud-Client-Windows.exe"
-          cp "$WIN_SERVER_EXE" "release-out/PocketCloud-Server-Windows.exe"
+          cp "$WIN_CLIENT_EXE" "release-out/PocketCloud-Client-Windows-${TAG}.exe"
+          cp "$WIN_SERVER_EXE" "release-out/PocketCloud-Server-Windows-${TAG}.exe"
           ls -lh release-out/
 
           cat <<EOF > release_notes.md
-          ## PocketCloud ${TAG}
+          ## PocketCloud ${TAG} — By NorthXbar
 
-          ### มีอะไรใหม่ใน ${TAG} (แก้ไขบั๊กแจ้งเตือนปิด Server → Client ตัดการเชื่อมต่ออัตโนมัติให้ทำงานทันที 100%)
-          - **แก้ไขบั๊กฝั่ง Direct HTTPS / Wi-Fi / LAN บน Android Client**: แก้ไข URL ของ `/api/events` ที่ซ้ำ `baseUrl` ทำให้ก่อนหน้านี้ Client ไม่ได้เชื่อมต่อสตรีมแจ้งเตือนตอนปิด Server
-          - **อัปเกรดสัญญาณปิดเซิร์ฟเวอร์ผ่าน Cloud ID (E2EE + PFS)**: เพิ่มแพ็กเก็ตเฉพาะ `PKT_SERVER_SHUTDOWN (0x04)` ที่เข้ารหัสด้วยกุญแจเซสชัน ECDH PFS + AAD แยกจากคิวข้อมูลปกติ (ป้องกันไม่ให้ `PKT_CLOSE` ตัดหน้าและลบสัญญาณทิ้งกลางทาง) พร้อมเพิ่มเวลา Flush เป็น 350ms
-          - **ป้องกัน Race Condition ตอนปิด Server**: ไม่ให้ระบบ Reconnect แทรกข้อความ `"การเชื่อมต่อขาดหาย"` หลังได้รับสัญญาณปิดเซิร์ฟเวอร์แล้ว — Client จะเด้งกลับหน้าเชื่อมต่อพร้อมข้อความ `"เซิร์ฟเวอร์ <ชื่อ> ปิดการทำงานแล้ว ระบบตัดการเชื่อมต่ออัตโนมัติ"` ทันทีทั้ง Wi-Fi/LAN และ Cloud ID
-          - **รวมการเซ็นลายเซ็นถาวรด้วย Release Keystore และฟีเจอร์ทั้งหมดจากรุ่นก่อนครบถ้วน** (ติดตั้งอัปเดตทับ v1.6.3 / v1.6.4 ได้ทันที)
+          ### มีอะไรใหม่ใน ${TAG}
+          - **ระบบล้างแคชอัตโนมัติตอนตัดการเชื่อมต่อ (Auto-Clear Cache on Disconnect)**:
+            - **Android Client**: เปิดใช้งานอัตโนมัติ (ตั้งค่าเปิด/ปิดได้ในหน้า **ตั้งค่าแคชไฟล์**) ลบแคชไฟล์ รูปย่อ และรายชื่อโฟลเดอร์ทันทีเมื่อกดตัดการเชื่อมต่อหรือเมื่อเซิร์ฟเวอร์ส่งสัญญาณปิดการทำงาน
+            - **Windows PC Client**: เพิ่มตัวเลือก **"ล้างแคชเมื่อตัดการเชื่อมต่อ"** (เปิดไว้เป็นค่าเริ่มต้น) ล้างไฟล์ชั่วคราว `%TEMP%\pocketcloud_cache` อัตโนมัติทันทีเมื่อตัดการเชื่อมต่อหรือปิดโปรแกรม
+          - **เลขเวอร์ชันตรงกันทุกแพลตฟอร์ม (`${TAG}`)**: ปรับเลขเวอร์ชันในแอป PC ทั้ง Client และ Server รวมถึงชื่อไฟล์ `.exe` ให้ตรงกับฝั่ง Android ทุกประการ
+          - **เครดิต `By NorthXbar` และเลขเวอร์ชัน** ในตำแหน่งที่สวยงามเหมาะสมครบทั้ง 4 แอป (Android Client/Server และ Windows PC Client/Server)
+          - **รวมการแก้ไขและฟีเจอร์ทั้งหมดจากรุ่นก่อนครบถ้วน**: แจ้งปิด Server ตัดการเชื่อมต่อทันที (v1.6.5), เซ็นลายเซ็นถาวร Release Keystore (v1.6.3), ปุ่ม Sort 6 รูปแบบ + กดค้าง Multi-Select (v1.6.2), แก้ `[WinError 5]` บันทึกทับ PDF (v1.6.1), แคชไฟล์ร่วมกับ BestSpace (v1.5.1), HTTPS TLS Pinning + Cloud ID E2EE PFS (v1.5.0)
 
           ### ไฟล์ดาวน์โหลด
           - **PocketCloud-Client-${TAG}.apk** — แอป Client สำหรับมือถือ Android + เชื่อมเข้า BestSpace / แอป Files (Android 8.0+, Release Signed)
           - **PocketCloud-Server-${TAG}.apk** — แอป Server สำหรับมือถือ Android (Android 8.0+, Release Signed)
-          - **PocketCloud-Server-Windows.exe** — โปรแกรม Server สำหรับ Windows PC (ไฟล์เดียว)
-          - **PocketCloud-Client-Windows.exe** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว)
+          - **PocketCloud-Server-Windows-${TAG}.exe** — โปรแกรม Server สำหรับ Windows PC (ไฟล์เดียว)
+          - **PocketCloud-Client-Windows-${TAG}.exe** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว)
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -232,15 +234,15 @@ jobs:
             gh release upload "$TAG" \
               "release-out/PocketCloud-Server-${TAG}.apk" \
               "release-out/PocketCloud-Client-${TAG}.apk" \
-              "release-out/PocketCloud-Client-Windows.exe" \
-              "release-out/PocketCloud-Server-Windows.exe" \
+              "release-out/PocketCloud-Client-Windows-${TAG}.exe" \
+              "release-out/PocketCloud-Server-Windows-${TAG}.exe" \
               --clobber
           else
             gh release create "$TAG" \
               "release-out/PocketCloud-Server-${TAG}.apk" \
               "release-out/PocketCloud-Client-${TAG}.apk" \
-              "release-out/PocketCloud-Client-Windows.exe" \
-              "release-out/PocketCloud-Server-Windows.exe" \
+              "release-out/PocketCloud-Client-Windows-${TAG}.exe" \
+              "release-out/PocketCloud-Server-Windows-${TAG}.exe" \
               --title "PocketCloud ${TAG}" \
               --notes-file release_notes.md \
               --latest

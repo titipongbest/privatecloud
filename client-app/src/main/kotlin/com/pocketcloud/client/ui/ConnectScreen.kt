@@ -86,15 +86,31 @@ fun ConnectScreen(
     onOpenCacheSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val appVersion = androidx.compose.runtime.remember(context) {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty().ifBlank { "1.6.6" }
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Column {
-                        Text("PocketCloud Client", fontWeight = FontWeight.Bold)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("PocketCloud Client", fontWeight = FontWeight.Bold)
+                            Text(
+                                text = "v$appVersion",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                         Text(
-                            "เข้าถึงไฟล์จากมือถือ Server ได้ทั้ง Wi-Fi และ 4G/5G",
+                            "เข้าถึงไฟล์จาก Server ได้ทั้ง Wi-Fi และ 4G/5G",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -400,7 +416,17 @@ fun ConnectScreen(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "PocketCloud Client v$appVersion • By NorthXbar",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+            Spacer(Modifier.height(8.dp))
         }
     }
 }
