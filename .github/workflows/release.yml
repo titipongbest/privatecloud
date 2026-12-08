@@ -211,10 +211,10 @@ jobs:
           cp "$WIN_SERVER_EXE" "release-out/PocketCloud-Server-Windows-${TAG}.exe"
           ls -lh release-out/
 
-          cat <<EOF > release_notes.md
-          ## PocketCloud ${TAG} — By NorthXbar
+          cat <<'EOF' | sed "s/__TAG__/${TAG}/g" > release_notes.md
+          ## PocketCloud __TAG__ — By NorthXbar
 
-          ### มีอะไรใหม่ใน ${TAG}
+          ### มีอะไรใหม่ใน __TAG__
           - **ไดรฟ์จำลองบน Windows File Explorer (Built-in Virtual Drive — ไม่ต้องลงไดรเวอร์เสริม)**:
             - เมื่อเชื่อมต่อกับ PocketCloud Server (ทั้ง Direct HTTPS/LAN และ Cloud ID E2EE) โปรแกรม **PocketCloud Client (PC)** จะเมาท์คลาวด์ขึ้นเป็นไดรฟ์บน Windows (เช่น `P:\`, เลือกตัวอักษรไดรฟ์ `P:`–`Z:` ได้เอง) ให้เปิดดู คัดลอก ลากวาง สร้างโฟลเดอร์ เปลี่ยนชื่อ ย้าย ลบ และแก้ไขเซฟไฟล์ PDF/Office ผ่าน **File Explorer** ได้ทันที
             - ทำงานผ่านสะพาน WebDAV เฉพาะเครื่อง (`127.0.0.1` loopback เท่านั้น) ที่ส่งข้อมูลแบบ Streaming บนช่องทางเข้ารหัสเดิมของ PocketCloud และยกเลิกการเมาท์ (`net use /delete`) อัตโนมัติทันทีเมื่อตัดการเชื่อมต่อ เซิร์ฟเวอร์ปิด หรือปิดโปรแกรม
@@ -224,10 +224,10 @@ jobs:
           - **รวมการแก้ไขและฟีเจอร์ทั้งหมดจากรุ่นก่อนครบถ้วน**: ล้างแคชอัตโนมัติตอนตัดการเชื่อมต่อ + เลขเวอร์ชันตรงกันทุกแพลตฟอร์ม + เครดิต By NorthXbar (v1.6.6), แจ้งปิด Server ตัดการเชื่อมต่อทันที (v1.6.5), เซ็นลายเซ็นถาวร Release Keystore (v1.6.3), ปุ่ม Sort 6 รูปแบบ + กดค้าง Multi-Select (v1.6.2), แก้ `[WinError 5]` บันทึกทับ PDF (v1.6.1), HTTPS TLS Pinning + Cloud ID E2EE PFS (v1.5.0)
 
           ### ไฟล์ดาวน์โหลด
-          - **PocketCloud-Client-Windows-${TAG}.exe** — โปรแกรม Client สำหรับ Windows Desktop พร้อม Virtual Drive + ปลดล็อก 4 GB (ไฟล์เดียว)
-          - **PocketCloud-Server-Windows-${TAG}.exe** — โปรแกรม Server สำหรับ Windows PC (ไฟล์เดียว)
-          - **PocketCloud-Client-${TAG}.apk** — แอป Client สำหรับมือถือ Android + เชื่อมเข้า BestSpace / แอป Files (Android 8.0+, Release Signed)
-          - **PocketCloud-Server-${TAG}.apk** — แอป Server สำหรับมือถือ Android (Android 8.0+, Release Signed)
+          - **PocketCloud-Client-Windows-__TAG__.exe** — โปรแกรม Client สำหรับ Windows Desktop พร้อม Virtual Drive + ปลดล็อก 4 GB (ไฟล์เดียว)
+          - **PocketCloud-Server-Windows-__TAG__.exe** — โปรแกรม Server สำหรับ Windows PC (ไฟล์เดียว)
+          - **PocketCloud-Client-__TAG__.apk** — แอป Client สำหรับมือถือ Android + เชื่อมเข้า BestSpace / แอป Files (Android 8.0+, Release Signed)
+          - **PocketCloud-Server-__TAG__.apk** — แอป Server สำหรับมือถือ Android (Android 8.0+, Release Signed)
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
