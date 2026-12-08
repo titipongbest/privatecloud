@@ -62,6 +62,7 @@ from pocketcloud_server_core import (
 PKT_DATA = 0x01
 PKT_ACK = 0x02
 PKT_CLOSE = 0x03
+PKT_SERVER_SHUTDOWN = 0x04
 
 INNER_CONTROL = 0x10
 INNER_BINARY = 0x11
@@ -356,6 +357,15 @@ class EncryptedPubSubTunnel:
         broker.subscribe(rx_topic, self._on_cipher_packet)
         threading.Thread(target=self._delivery_loop, daemon=True).start()
         threading.Thread(target=self._retransmit_loop, daemon=True).start()
+
+    def send_server_shutdown(self, reason: str = "เซิร์ฟเวอร์ปิดการทำงานแล้ว") -> None:
+        if self._closed.is_set():
+            return
+        try:
+            plain = bytes([PKT_SERVER_SHUTDOWN]) + reason.encode("utf-8")
+            self.broker.publish(self.tx_topic, encrypt_aes_gcm(self.secret_key, plain, self._tx_aad))
+        except Exception:
+            pass
 
     def send(self, inner_type: int, inner_bytes: bytes) -> None:
         while not self._closed.is_set():
@@ -662,6 +672,7 @@ class ServerTunnelSession:
         self.on_dispose()
 
     def notify_shutdown(self, reason: str = "เซิร์ฟเวอร์ปิดการทำงานแล้ว") -> None:
+        self.tunnel.send_server_shutdown(reason)
         try:
             ctrl = json.dumps({"type": "server_shutdown", "message": reason}).encode("utf-8")
             self.tunnel.send(INNER_CONTROL, ctrl)
@@ -898,7 +909,7 @@ class CloudSignalingServer:
         if sessions:
             for s in sessions:
                 s.notify_shutdown("เซิร์ฟเวอร์ปิดการทำงานแล้ว")
-            time.sleep(0.18)
+            time.sleep(0.35)
         for s in sessions:
             try:
                 s.close()

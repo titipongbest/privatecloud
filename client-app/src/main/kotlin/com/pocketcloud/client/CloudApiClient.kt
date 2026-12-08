@@ -100,42 +100,69 @@ class CloudApiClient(
      * or false if the stream ended without a shutdown event (transient drop -> retry).
      */
     suspend fun listenServerEvents(onServerShutdown: (String) -> Unit): Boolean? = withContext(Dispatchers.IO) {
-        val req = requestBuilder("$normalizedBaseUrl/api/events")
+        val req = requestBuilder("/api/events")
             .header("Accept", "text/event-stream")
             .get()
             .build()
-        executeCancellable(eventOkHttp, req).use { resp ->
-            if (resp.code == 404 || resp.code == 405 || resp.code == 401 || resp.code == 403) {
-                return@withContext null
-            }
-            if (!resp.isSuccessful) {
-                throw CloudApiException("Event stream HTTP ${resp.code}", resp.code)
-            }
-            val body = resp.body ?: return@withContext false
-            val reader = body.byteStream().bufferedReader(Charsets.UTF_8)
-            var currentEvent = ""
-            while (true) {
-                val line = reader.readLine() ?: break
-                when {
-                    line.startsWith("event:") -> {
-                        currentEvent = line.substringAfter("event:").trim()
+        val call = eventOkHttp.newCall(req)
+        val completionHandle = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+            ?.invokeOnCompletion { call.cancel() }
+        try {
+            val resp = suspendCancellableCoroutine<Response> { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
                     }
-                    line.startsWith("data:") -> {
-                        val payload = line.substringAfter("data:").trim()
-                        val parsed = runCatching {
-                            CloudProtocol.json.decodeFromString<com.pocketcloud.shared.ServerEventPayload>(payload)
-                        }.getOrNull()
-                        if (parsed?.type == "server_shutdown" || currentEvent == "shutdown") {
-                            onServerShutdown(parsed?.message?.ifBlank { "เซิร์ฟเวอร์ปิดการทำงานแล้ว" } ?: "เซิร์ฟเวอร์ปิดการทำงานแล้ว")
-                            return@withContext true
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) {
+                            cont.resume(response)
+                        } else {
+                            response.close()
                         }
                     }
-                    line.isBlank() -> {
-                        currentEvent = ""
+                })
+            }
+            resp.use { r ->
+                if (r.code == 404 || r.code == 405 || r.code == 401 || r.code == 403) {
+                    return@withContext null
+                }
+                if (!r.isSuccessful) {
+                    throw CloudApiException("Event stream HTTP ${r.code}", r.code)
+                }
+                val body = r.body ?: return@withContext false
+                val reader = body.byteStream().bufferedReader(Charsets.UTF_8)
+                var currentEvent = ""
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    when {
+                        line.startsWith("event:") -> {
+                            currentEvent = line.substringAfter("event:").trim()
+                        }
+                        line.startsWith("data:") -> {
+                            val payload = line.substringAfter("data:").trim()
+                            val parsed = runCatching {
+                                CloudProtocol.json.decodeFromString<com.pocketcloud.shared.ServerEventPayload>(payload)
+                            }.getOrNull()
+                            if (parsed?.type == "server_shutdown" || currentEvent == "shutdown") {
+                                onServerShutdown(
+                                    parsed?.message?.ifBlank { "เซิร์ฟเวอร์ปิดการทำงานแล้ว" }
+                                        ?: "เซิร์ฟเวอร์ปิดการทำงานแล้ว"
+                                )
+                                return@withContext true
+                            }
+                        }
+                        line.isBlank() -> {
+                            currentEvent = ""
+                        }
                     }
                 }
+                false
             }
-            false
+        } finally {
+            completionHandle?.dispose()
+            call.cancel()
         }
     }
 

@@ -95,13 +95,15 @@ internal class EncryptedPubSubTunnel(
     private val secretKey: SecretKey,
     private val scope: CoroutineScope,
     private val onFrame: suspend (innerType: Byte, innerBytes: ByteArray) -> Unit,
-    private val onClosed: () -> Unit = {}
+    private val onClosed: () -> Unit = {},
+    private val onServerShutdown: (String) -> Unit = {}
 ) : Closeable {
 
     companion object {
         private const val PKT_DATA: Byte = 0x01
         private const val PKT_ACK: Byte = 0x02
         private const val PKT_CLOSE: Byte = 0x03
+        private const val PKT_SERVER_SHUTDOWN: Byte = 0x04
 
         const val INNER_CONTROL: Byte = 0x10
         const val INNER_BINARY: Byte = 0x11
@@ -180,6 +182,21 @@ internal class EncryptedPubSubTunnel(
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Sends an immediate, out-of-band, AAD-authenticated shutdown packet that bypasses sliding-window
+     * sequence ordering so it can never be delayed or dropped by PKT_CLOSE or in-flight transfers.
+     */
+    fun sendServerShutdown(reason: String = "เซิร์ฟเวอร์ปิดการทำงานแล้ว") {
+        if (closed.get()) return
+        runCatching {
+            val msgBytes = reason.toByteArray(StandardCharsets.UTF_8)
+            val plain = ByteArray(1 + msgBytes.size)
+            plain[0] = PKT_SERVER_SHUTDOWN
+            System.arraycopy(msgBytes, 0, plain, 1, msgBytes.size)
+            broker.publish(txTopic, CloudCrypto.encryptAesGcm(secretKey, plain, txAad))
         }
     }
 
@@ -269,6 +286,16 @@ internal class EncryptedPubSubTunnel(
                 for (item in readyToDeliver) {
                     deliveryChannel.trySend(item)
                 }
+            }
+
+            PKT_SERVER_SHUTDOWN -> {
+                val reason = if (plain.size > 1) {
+                    String(plain, 1, plain.size - 1, StandardCharsets.UTF_8)
+                } else {
+                    "เซิร์ฟเวอร์ปิดการทำงานแล้ว"
+                }
+                runCatching { onServerShutdown(reason.ifBlank { "เซิร์ฟเวอร์ปิดการทำงานแล้ว" }) }
+                close()
             }
 
             PKT_CLOSE -> {
@@ -524,7 +551,7 @@ class CloudSignalingServer(
         val activeSessions = sessions.values.toList()
         if (activeSessions.isNotEmpty()) {
             activeSessions.forEach { it.notifyShutdown("เซิร์ฟเวอร์ปิดการทำงานแล้ว") }
-            runCatching { Thread.sleep(180L) }
+            runCatching { Thread.sleep(350L) }
         }
         activeSessions.forEach { it.close() }
         sessions.clear()
@@ -560,12 +587,15 @@ private class ServerTunnelSession(
     )
 
     fun notifyShutdown(reason: String = "เซิร์ฟเวอร์ปิดการทำงานแล้ว") {
+        // Send out-of-band PKT_SERVER_SHUTDOWN first (immune to sequence ordering & PKT_CLOSE races)
+        tunnel.sendServerShutdown(reason)
+        // Also send control frame for backwards compatibility
         runCatching {
             val payload = CloudProtocol.json.encodeToString(
                 TunnelControlMessage(type = "server_shutdown", message = reason)
             ).toByteArray(StandardCharsets.UTF_8)
             kotlinx.coroutines.runBlocking {
-                withTimeoutOrNull(400L) {
+                withTimeoutOrNull(250L) {
                     tunnel.send(EncryptedPubSubTunnel.INNER_CONTROL, payload)
                 }
             }
@@ -992,6 +1022,7 @@ internal class LocalLoopbackHttpBridge(
     )
 
     private val pendingCalls = ConcurrentHashMap<String, PendingClientCall>()
+    private val shutdownFired = AtomicBoolean(false)
     @Volatile
     private var serverShutdownListener: ((String) -> Unit)? = null
     @Volatile
@@ -1004,8 +1035,18 @@ internal class LocalLoopbackHttpBridge(
         secretKey = secretKey,
         scope = scope,
         onFrame = { type, bytes -> handleServerFrame(type, bytes) },
-        onClosed = { abortAllPending("Cloud tunnel disconnected") }
+        onClosed = { abortAllPending("Cloud tunnel disconnected") },
+        onServerShutdown = { reason -> triggerServerShutdown(reason) }
     )
+
+    private fun triggerServerShutdown(reason: String) {
+        val cleanReason = reason.ifBlank { "เซิร์ฟเวอร์ปิดการทำงานแล้ว" }
+        if (!shutdownFired.compareAndSet(false, true)) return
+        serverShutdownReason = cleanReason
+        abortAllPending(cleanReason)
+        runCatching { serverShutdownListener?.invoke(cleanReason) }
+        scope.launch { close() }
+    }
 
     override val isAlive: Boolean
         get() = !closed.get() && !tunnel.isClosed && serverSocket?.isClosed == false
@@ -1212,11 +1253,7 @@ internal class LocalLoopbackHttpBridge(
         }.getOrNull() ?: return
 
         if (msg.type == "server_shutdown") {
-            val reason = msg.message.ifBlank { "เซิร์ฟเวอร์ปิดการทำงานแล้ว" }
-            serverShutdownReason = reason
-            abortAllPending(reason)
-            serverShutdownListener?.invoke(reason)
-            scope.launch { close() }
+            triggerServerShutdown(msg.message)
             return
         }
 

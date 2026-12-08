@@ -721,18 +721,20 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 newClient
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                if (!_state.value.isConnected) return@withLock null
                 val msg = if (e is CloudAuthException) {
                     "รหัส PIN บนเครื่อง Server เปลี่ยนไป กรุณาเชื่อมต่อใหม่"
                 } else {
                     "การเชื่อมต่อขาดหาย — ระบบกำลังรอเน็ตและเชื่อมต่อใหม่อัตโนมัติ"
                 }
                 _state.update {
+                    if (!it.isConnected) return@update it
                     it.copy(
                         isReconnecting = false,
                         connectionLostMessage = msg
                     )
                 }
-                if (e !is CloudAuthException) {
+                if (e !is CloudAuthException && _state.value.isConnected) {
                     scheduleBackgroundReconnect()
                 }
                 null

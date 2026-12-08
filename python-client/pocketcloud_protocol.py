@@ -46,6 +46,7 @@ FRAME_RES_CHUNK = 0x02
 PKT_DATA = 0x01
 PKT_ACK = 0x02
 PKT_CLOSE = 0x03
+PKT_SERVER_SHUTDOWN = 0x04
 
 INNER_CONTROL = 0x10
 INNER_BINARY = 0x11
@@ -659,6 +660,7 @@ class EncryptedPubSubTunnel:
         secret_key: bytes,
         on_frame: Callable[[int, bytes], None],
         on_closed: Optional[Callable[[], None]] = None,
+        on_server_shutdown: Optional[Callable[[str], None]] = None,
     ):
         self.broker = broker
         self.tx_topic = tx_topic
@@ -668,6 +670,7 @@ class EncryptedPubSubTunnel:
         self.secret_key = secret_key
         self.on_frame = on_frame
         self.on_closed = on_closed
+        self.on_server_shutdown = on_server_shutdown
 
         self._closed = threading.Event()
         self._tx_lock = threading.Lock()
@@ -739,6 +742,14 @@ class EncryptedPubSubTunnel:
                     self._out_of_order[seq] = (inner_type, inner_bytes)
             if ack_to_send >= 1:
                 self._send_ack(ack_to_send)
+        elif pkt_type == PKT_SERVER_SHUTDOWN:
+            reason = plain[1:].decode("utf-8", errors="replace").strip() if len(plain) > 1 else ""
+            if self.on_server_shutdown:
+                try:
+                    self.on_server_shutdown(reason or "เซิร์ฟเวอร์ปิดการทำงานแล้ว")
+                except Exception:
+                    pass
+            self.close()
         elif pkt_type == PKT_CLOSE:
             self.close()
 
@@ -808,6 +819,7 @@ class LocalLoopbackHttpBridge:
         self.local_port = 0
         self._shutdown_cb: Optional[Callable[[str], None]] = None
         self._shutdown_reason: Optional[str] = None
+        self._shutdown_fired = threading.Event()
 
         self.tunnel = EncryptedPubSubTunnel(
             broker=broker,
@@ -816,7 +828,23 @@ class LocalLoopbackHttpBridge:
             secret_key=secret_key,
             on_frame=self._on_server_frame,
             on_closed=self._abort_all,
+            on_server_shutdown=self._trigger_server_shutdown,
         )
+
+    def _trigger_server_shutdown(self, reason: str) -> None:
+        clean_reason = reason or "เซิร์ฟเวอร์ปิดการทำงานแล้ว"
+        if self._shutdown_fired.is_set():
+            return
+        self._shutdown_fired.set()
+        self._shutdown_reason = clean_reason
+        self._abort_all()
+        cb = self._shutdown_cb
+        if cb is not None:
+            try:
+                cb(clean_reason)
+            except Exception:
+                pass
+        threading.Thread(target=self.close, daemon=True).start()
 
     def set_on_server_shutdown(self, callback: Optional[Callable[[str], None]]) -> None:
         self._shutdown_cb = callback
@@ -995,16 +1023,7 @@ class LocalLoopbackHttpBridge:
             return
         mtype = msg.get("type")
         if mtype == "server_shutdown":
-            reason = str(msg.get("message") or "เซิร์ฟเวอร์ปิดการทำงานแล้ว")
-            self._shutdown_reason = reason
-            self._abort_all()
-            cb = self._shutdown_cb
-            if cb is not None:
-                try:
-                    cb(reason)
-                except Exception:
-                    pass
-            threading.Thread(target=self.close, daemon=True).start()
+            self._trigger_server_shutdown(str(msg.get("message") or "เซิร์ฟเวอร์ปิดการทำงานแล้ว"))
             return
         req_id = msg.get("id", "")
         with self._pending_lock:
