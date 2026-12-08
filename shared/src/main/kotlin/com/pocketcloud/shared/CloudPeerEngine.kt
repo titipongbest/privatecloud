@@ -73,6 +73,7 @@ class CloudAuthException(message: String) : IOException(message)
 
 interface CloudBridgeHandle : Closeable {
     val isAlive: Boolean
+    fun setOnServerShutdownListener(listener: ((String) -> Unit)?) {}
 }
 
 data class CloudResolvedConnection(
@@ -520,7 +521,12 @@ class CloudSignalingServer(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
-        sessions.values.forEach { it.close() }
+        val activeSessions = sessions.values.toList()
+        if (activeSessions.isNotEmpty()) {
+            activeSessions.forEach { it.notifyShutdown("เซิร์ฟเวอร์ปิดการทำงานแล้ว") }
+            runCatching { Thread.sleep(180L) }
+        }
+        activeSessions.forEach { it.close() }
         sessions.clear()
         synchronized(brokers) {
             brokers.forEach { runCatching { it.close() } }
@@ -552,6 +558,19 @@ private class ServerTunnelSession(
         onFrame = { type, bytes -> onIncomingFrame(type, bytes) },
         onClosed = { cleanupAll() }
     )
+
+    fun notifyShutdown(reason: String = "เซิร์ฟเวอร์ปิดการทำงานแล้ว") {
+        runCatching {
+            val payload = CloudProtocol.json.encodeToString(
+                TunnelControlMessage(type = "server_shutdown", message = reason)
+            ).toByteArray(StandardCharsets.UTF_8)
+            kotlinx.coroutines.runBlocking {
+                withTimeoutOrNull(400L) {
+                    tunnel.send(EncryptedPubSubTunnel.INNER_CONTROL, payload)
+                }
+            }
+        }
+    }
 
     private suspend fun onIncomingFrame(innerType: Byte, bytes: ByteArray) {
         if (innerType == EncryptedPubSubTunnel.INNER_BINARY) {
@@ -973,6 +992,10 @@ internal class LocalLoopbackHttpBridge(
     )
 
     private val pendingCalls = ConcurrentHashMap<String, PendingClientCall>()
+    @Volatile
+    private var serverShutdownListener: ((String) -> Unit)? = null
+    @Volatile
+    private var serverShutdownReason: String? = null
 
     private val tunnel = EncryptedPubSubTunnel(
         broker = broker,
@@ -986,6 +1009,14 @@ internal class LocalLoopbackHttpBridge(
 
     override val isAlive: Boolean
         get() = !closed.get() && !tunnel.isClosed && serverSocket?.isClosed == false
+
+    override fun setOnServerShutdownListener(listener: ((String) -> Unit)?) {
+        serverShutdownListener = listener
+        val alreadyReason = serverShutdownReason
+        if (alreadyReason != null && listener != null) {
+            listener.invoke(alreadyReason)
+        }
+    }
 
     val localPort: Int
         get() = serverSocket?.localPort ?: 0
@@ -1179,6 +1210,15 @@ internal class LocalLoopbackHttpBridge(
         val msg = runCatching {
             CloudProtocol.json.decodeFromString<TunnelControlMessage>(String(bytes, StandardCharsets.UTF_8))
         }.getOrNull() ?: return
+
+        if (msg.type == "server_shutdown") {
+            val reason = msg.message.ifBlank { "เซิร์ฟเวอร์ปิดการทำงานแล้ว" }
+            serverShutdownReason = reason
+            abortAllPending(reason)
+            serverShutdownListener?.invoke(reason)
+            scope.launch { close() }
+            return
+        }
 
         val call = pendingCalls[msg.id] ?: return
         when (msg.type) {

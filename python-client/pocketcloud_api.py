@@ -302,5 +302,58 @@ class CloudApiClient:
         )
         self._raise_for_error(resp)
 
+    def listen_server_events(
+        self,
+        stop_event,
+        on_shutdown: Callable[[str], None],
+    ) -> bool:
+        """
+        Subscribes to authenticated /api/events SSE stream on Direct HTTPS/LAN servers.
+        Returns True when server_shutdown was received, False if endpoint unsupported (404/401/405).
+        """
+        import json as _json
+
+        resp = self._session.get(
+            f"{self.base_url}/api/events",
+            headers=self._headers({"Accept": "text/event-stream"}),
+            stream=True,
+            timeout=(self.timeout, 40.0),
+        )
+        try:
+            if resp.status_code in (401, 403, 404, 405):
+                return False
+            self._raise_for_error(resp)
+            cur_event = ""
+            for raw_line in resp.iter_lines(chunk_size=1, decode_unicode=True):
+                if stop_event.is_set():
+                    return False
+                if raw_line is None:
+                    continue
+                line = raw_line.strip()
+                if not line:
+                    cur_event = ""
+                    continue
+                if line.startswith("event:"):
+                    cur_event = line.split(":", 1)[1].strip()
+                elif line.startswith("data:"):
+                    payload_str = line.split(":", 1)[1].strip()
+                    msg_type = ""
+                    msg_text = ""
+                    try:
+                        parsed = _json.loads(payload_str)
+                        msg_type = str(parsed.get("type") or "")
+                        msg_text = str(parsed.get("message") or "")
+                    except Exception:
+                        pass
+                    if msg_type == "server_shutdown" or cur_event == "shutdown":
+                        on_shutdown(msg_text or "เซิร์ฟเวอร์ปิดการทำงานแล้ว")
+                        return True
+            return False
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
     def close(self) -> None:
         self._session.close()

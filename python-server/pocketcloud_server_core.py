@@ -24,6 +24,7 @@ import json
 import mimetypes
 import os
 import platform
+import queue
 import secrets
 import shutil
 import socket
@@ -960,6 +961,55 @@ class CloudHttpResponse:
             self.body_stream = None
 
 
+class _SseEventStream:
+    """Thread-safe blocking byte stream for authenticated Server-Sent Events (/api/events)."""
+
+    def __init__(self, on_close: Callable[["_SseEventStream"], None]):
+        self._on_close = on_close
+        self._q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=16)
+        self._closed = threading.Event()
+        self._buf = b""
+        self._q.put(b": connected\n\n")
+
+    def push(self, data: bytes) -> None:
+        if not data or self._closed.is_set():
+            return
+        try:
+            self._q.put_nowait(data)
+        except queue.Full:
+            pass
+
+    def finish(self) -> None:
+        if not self._closed.is_set():
+            self._closed.set()
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def read(self, size: int = 4096) -> bytes:
+        if not self._buf:
+            try:
+                chunk = self._q.get(timeout=25.0)
+            except queue.Empty:
+                if self._closed.is_set():
+                    return b""
+                chunk = b": ping\n\n"
+            if chunk is None:
+                return b""
+            self._buf = chunk
+        out = self._buf[:size]
+        self._buf = self._buf[size:]
+        return out
+
+    def close(self) -> None:
+        self.finish()
+        try:
+            self._on_close(self)
+        except Exception:
+            pass
+
+
 class CloudRequestHandler:
     DIR_CACHE_TTL_SEC = 30.0
     MAX_DIR_CACHE_ENTRIES = 40
@@ -987,6 +1037,28 @@ class CloudRequestHandler:
 
         self._auth_lock = threading.Lock()
         self._auth_failures: Dict[str, Tuple[int, float, float]] = {}
+
+        self._sse_lock = threading.Lock()
+        self._sse_streams: List[_SseEventStream] = []
+        self._shutdown_notified = False
+        self._shutdown_reason = "เซิร์ฟเวอร์ปิดการทำงานแล้ว"
+
+    def notify_shutdown(self, reason: str = "เซิร์ฟเวอร์ปิดการทำงานแล้ว") -> int:
+        with self._sse_lock:
+            self._shutdown_reason = reason
+            if self._shutdown_notified:
+                return 0
+            self._shutdown_notified = True
+            streams = list(self._sse_streams)
+            self._sse_streams.clear()
+        if not streams:
+            return 0
+        payload = json.dumps({"type": "server_shutdown", "message": reason}, ensure_ascii=False)
+        frame = f"event: shutdown\ndata: {payload}\n\n".encode("utf-8")
+        for st in streams:
+            st.push(frame)
+            st.finish()
+        return len(streams)
 
     def _invalidate_dir_cache(self, path: str) -> None:
         clean = path.strip("/")
@@ -1166,6 +1238,29 @@ class CloudRequestHandler:
                 }
                 self.on_log(f"เชื่อมต่อสำเร็จ: {request.remote_address or 'client'}")
                 return self._json_response(200, "OK", info)
+
+            if eff_method == "GET" and path == "/api/events":
+                sse_headers = self._base_headers()
+                sse_headers["Content-Type"] = "text/event-stream; charset=utf-8"
+                sse_headers["Cache-Control"] = "no-cache, no-store"
+                sse_headers["X-Accel-Buffering"] = "no"
+                with self._sse_lock:
+                    already = self._shutdown_notified
+                    reason = self._shutdown_reason
+                    if not already:
+                        def _on_close(st_ref) -> None:
+                            with self._sse_lock:
+                                try:
+                                    self._sse_streams.remove(st_ref)
+                                except ValueError:
+                                    pass
+                        stream = _SseEventStream(on_close=_on_close)
+                        self._sse_streams.append(stream)
+                if already:
+                    payload = json.dumps({"type": "server_shutdown", "message": reason}, ensure_ascii=False)
+                    data = f"event: shutdown\ndata: {payload}\n\n".encode("utf-8")
+                    return CloudHttpResponse(200, "OK", sse_headers, len(data), body_bytes=data)
+                return CloudHttpResponse(200, "OK", sse_headers, -1, body_stream=stream, bytes_to_send=-1)
 
             if eff_method == "GET" and path == "/api/files":
                 safe_path = normalize_safe_path(qparams.get("path"))
@@ -1532,6 +1627,12 @@ class EmbeddedHttpsServer:
         return self.actual_port
 
     def stop(self) -> None:
+        try:
+            notified = self.handler.notify_shutdown("เซิร์ฟเวอร์ปิดการทำงานแล้ว")
+            if notified > 0:
+                time.sleep(0.15)
+        except Exception:
+            pass
         srv = self._httpd
         self._httpd = None
         if srv is not None:
@@ -1630,13 +1731,21 @@ class EmbeddedHttpsServer:
                             conn.sendall(resp.body_bytes)
                     elif resp.body_stream is not None:
                         rem = resp.bytes_to_send
-                        while rem > 0:
-                            chunk = resp.body_stream.read(min(65536, rem))
-                            if not chunk:
-                                break
-                            conn.sendall(chunk)
-                            rem -= len(chunk)
-                            self.on_bytes_transferred(len(chunk))
+                        if rem < 0:
+                            conn.settimeout(30.0)
+                            while True:
+                                chunk = resp.body_stream.read(4096)
+                                if not chunk:
+                                    break
+                                conn.sendall(chunk)
+                        else:
+                            while rem > 0:
+                                chunk = resp.body_stream.read(min(65536, rem))
+                                if not chunk:
+                                    break
+                                conn.sendall(chunk)
+                                rem -= len(chunk)
+                                self.on_bytes_transferred(len(chunk))
             finally:
                 resp.close()
         except Exception:

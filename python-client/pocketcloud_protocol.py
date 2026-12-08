@@ -806,6 +806,8 @@ class LocalLoopbackHttpBridge:
         self._pending_lock = threading.Lock()
         self._server_sock: Optional[socket.socket] = None
         self.local_port = 0
+        self._shutdown_cb: Optional[Callable[[str], None]] = None
+        self._shutdown_reason: Optional[str] = None
 
         self.tunnel = EncryptedPubSubTunnel(
             broker=broker,
@@ -815,6 +817,14 @@ class LocalLoopbackHttpBridge:
             on_frame=self._on_server_frame,
             on_closed=self._abort_all,
         )
+
+    def set_on_server_shutdown(self, callback: Optional[Callable[[str], None]]) -> None:
+        self._shutdown_cb = callback
+        if self._shutdown_reason is not None and callback is not None:
+            try:
+                callback(self._shutdown_reason)
+            except Exception:
+                pass
 
     def start(self) -> int:
         ss = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -983,12 +993,24 @@ class LocalLoopbackHttpBridge:
             msg = json.loads(data.decode("utf-8"))
         except Exception:
             return
+        mtype = msg.get("type")
+        if mtype == "server_shutdown":
+            reason = str(msg.get("message") or "เซิร์ฟเวอร์ปิดการทำงานแล้ว")
+            self._shutdown_reason = reason
+            self._abort_all()
+            cb = self._shutdown_cb
+            if cb is not None:
+                try:
+                    cb(reason)
+                except Exception:
+                    pass
+            threading.Thread(target=self.close, daemon=True).start()
+            return
         req_id = msg.get("id", "")
         with self._pending_lock:
             call = self._pending.get(req_id)
         if call is None:
             return
-        mtype = msg.get("type")
         if mtype == "res_start":
             call.headers_msg = msg
             call.headers_event.set()

@@ -99,6 +99,10 @@ class EmbeddedHttpServer(
     }
 
     fun stop() {
+        val notified = runCatching { handler.notifyShutdown() }.getOrDefault(0)
+        if (notified > 0) {
+            runCatching { Thread.sleep(150L) }
+        }
         runCatching { serverSocket?.close() }
         serverSocket = null
         acceptJob?.cancel()
@@ -181,6 +185,10 @@ class EmbeddedHttpServer(
             )
 
             handler.handle(request).use { response ->
+                val isEventStream = response.contentLength < 0L
+                if (isEventStream) {
+                    runCatching { socket.soTimeout = 0 }
+                }
                 val statusHeader = buildString {
                     append("HTTP/1.1 ${response.status} ${response.statusText}\r\n")
                     append("Connection: close\r\n")
@@ -193,16 +201,22 @@ class EmbeddedHttpServer(
                     append("\r\n")
                 }
                 output.write(statusHeader.toByteArray(StandardCharsets.US_ASCII))
+                if (isEventStream) {
+                    output.flush()
+                }
 
                 val stream = response.bodyStream
                 if (stream != null && !method.equals("HEAD", ignoreCase = true)) {
-                    val buf = ByteArray(64 * 1024)
+                    val buf = ByteArray(if (isEventStream) 4096 else 64 * 1024)
                     var remaining = if (response.bytesToSend >= 0) response.bytesToSend else Long.MAX_VALUE
                     while (remaining > 0) {
                         val toRead = minOf(buf.size.toLong(), remaining).toInt()
                         val read = stream.read(buf, 0, toRead)
                         if (read <= 0) break
                         output.write(buf, 0, read)
+                        if (isEventStream) {
+                            output.flush()
+                        }
                         if (remaining != Long.MAX_VALUE) {
                             remaining -= read
                         }

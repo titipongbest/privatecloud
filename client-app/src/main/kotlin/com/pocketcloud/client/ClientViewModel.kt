@@ -161,6 +161,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     private var searchJob: Job? = null
     private var previewJob: Job? = null
     private var autoReconnectLoopJob: Job? = null
+    private var serverEventJob: Job? = null
     private var handledInitialDeepLink = false
     private var attemptedAutoConnect = false
 
@@ -558,6 +559,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 loadMoreJob?.cancel()
                 searchJob?.cancel()
                 inFlightThumbs.clear()
+                startServerShutdownMonitor(finalClient, newBridge)
                 loadDirectory("")
             } catch (e: Exception) {
                 closeBridgeQuietly()
@@ -577,6 +579,47 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(isConnecting = false, connectError = friendlyError)
                 }
             }
+        }
+    }
+
+    private fun startServerShutdownMonitor(client: CloudApiClient, bridge: CloudBridgeHandle?) {
+        serverEventJob?.cancel()
+        if (bridge != null) {
+            bridge.setOnServerShutdownListener { reason ->
+                handleRemoteServerShutdown(reason)
+            }
+            return
+        }
+        serverEventJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive && _state.value.isConnected && activeApiClient === client) {
+                val keepListening = try {
+                    when (client.listenServerEvents { reason -> handleRemoteServerShutdown(reason) }) {
+                        true -> false   // Received server_shutdown -> disconnecting
+                        null -> false   // Older server without /api/events -> stop silently
+                        false -> true   // Stream closed transiently -> retry after delay
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    true
+                }
+                if (!keepListening) break
+                delay(4000L)
+            }
+        }
+    }
+
+    private fun handleRemoteServerShutdown(reason: String) {
+        viewModelScope.launch {
+            val snap = _state.value
+            if (!snap.isConnected) return@launch
+            val serverName = snap.serverInfo?.deviceName.orEmpty()
+            val notice = if (serverName.isNotBlank()) {
+                "เซิร์ฟเวอร์ $serverName ปิดการทำงานแล้ว ระบบตัดการเชื่อมต่ออัตโนมัติ"
+            } else {
+                reason.ifBlank { "เซิร์ฟเวอร์ปิดการทำงานแล้ว ระบบตัดการเชื่อมต่ออัตโนมัติ" }
+            }
+            disconnect(disconnectNotice = notice)
         }
     }
 
@@ -674,6 +717,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                         thumbnailEpoch = state.thumbnailEpoch + 1
                     )
                 }
+                startServerShutdownMonitor(newClient, newBridge)
                 newClient
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -1823,7 +1867,9 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun disconnect() {
+    fun disconnect(disconnectNotice: String? = null) {
+        serverEventJob?.cancel()
+        serverEventJob = null
         autoReconnectLoopJob?.cancel()
         loadDirJob?.cancel()
         loadMoreJob?.cancel()
@@ -1835,6 +1881,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         savedStore.setAutoConnectServer(null)
         val bridge = activeTunnelBridge
         val spec = activeConnectionSpec
+        bridge?.setOnServerShutdownListener(null)
         CloudSessionPool.disconnectUiSession(
             context = appContext,
             server = spec?.let { SavedServer(it.displayAddress, it.pin, "", "", it.cloudId) },
@@ -1864,7 +1911,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
                 streamingItem = null,
                 streamingUrl = "",
                 transferProgress = null,
-                browserError = null
+                browserError = null,
+                connectError = disconnectNotice
             )
         }
         discoveryManager.startDiscovery()
@@ -1873,6 +1921,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     private fun closeBridgeQuietly() {
         val bridge = activeTunnelBridge
         val spec = activeConnectionSpec
+        bridge?.setOnServerShutdownListener(null)
         CloudSessionPool.unregisterUiSession(
             server = spec?.let { SavedServer(it.displayAddress, it.pin, "", "", it.cloudId) },
             bridge = bridge
@@ -1882,6 +1931,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        serverEventJob?.cancel()
         autoReconnectLoopJob?.cancel()
         connectivityCallback?.let { cb ->
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

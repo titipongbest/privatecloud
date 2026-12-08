@@ -88,6 +88,57 @@ class CloudApiClient(
             .build()
     }
 
+    private val eventOkHttp: OkHttpClient by lazy {
+        okHttp.newBuilder()
+            .readTimeout(0, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
+     * Subscribes to Server-Sent Events (/api/events) on Direct HTTPS / LAN connections.
+     * Returns true when server_shutdown was received, null if unsupported (404/401/405),
+     * or false if the stream ended without a shutdown event (transient drop -> retry).
+     */
+    suspend fun listenServerEvents(onServerShutdown: (String) -> Unit): Boolean? = withContext(Dispatchers.IO) {
+        val req = requestBuilder("$normalizedBaseUrl/api/events")
+            .header("Accept", "text/event-stream")
+            .get()
+            .build()
+        executeCancellable(eventOkHttp, req).use { resp ->
+            if (resp.code == 404 || resp.code == 405 || resp.code == 401 || resp.code == 403) {
+                return@withContext null
+            }
+            if (!resp.isSuccessful) {
+                throw CloudApiException("Event stream HTTP ${resp.code}", resp.code)
+            }
+            val body = resp.body ?: return@withContext false
+            val reader = body.byteStream().bufferedReader(Charsets.UTF_8)
+            var currentEvent = ""
+            while (true) {
+                val line = reader.readLine() ?: break
+                when {
+                    line.startsWith("event:") -> {
+                        currentEvent = line.substringAfter("event:").trim()
+                    }
+                    line.startsWith("data:") -> {
+                        val payload = line.substringAfter("data:").trim()
+                        val parsed = runCatching {
+                            CloudProtocol.json.decodeFromString<com.pocketcloud.shared.ServerEventPayload>(payload)
+                        }.getOrNull()
+                        if (parsed?.type == "server_shutdown" || currentEvent == "shutdown") {
+                            onServerShutdown(parsed?.message?.ifBlank { "เซิร์ฟเวอร์ปิดการทำงานแล้ว" } ?: "เซิร์ฟเวอร์ปิดการทำงานแล้ว")
+                            return@withContext true
+                        }
+                    }
+                    line.isBlank() -> {
+                        currentEvent = ""
+                    }
+                }
+            }
+            false
+        }
+    }
+
     private suspend fun executeCancellable(client: OkHttpClient, req: Request): Response =
         suspendCancellableCoroutine { cont ->
             val call = client.newCall(req)

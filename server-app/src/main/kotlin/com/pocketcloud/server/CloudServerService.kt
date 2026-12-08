@@ -70,6 +70,7 @@ class CloudServerService : Service() {
     }
 
     private var httpServer: EmbeddedHttpServer? = null
+    private var requestHandler: CloudRequestHandler? = null
     private var nsdAdvertiser: NsdAdvertiser? = null
     private var lanBeacon: LanDiscoveryBeacon? = null
     private var cloudSignaling: CloudSignalingServer? = null
@@ -212,6 +213,7 @@ class CloudServerService : Service() {
             onLog = { msg -> ServerStateRepository.addLog(msg) },
             onBytesTransferred = { bytes -> ServerStateRepository.addBytesTransferred(bytes) }
         )
+        requestHandler = handler
 
         try {
             val server = EmbeddedHttpServer(
@@ -370,16 +372,22 @@ class CloudServerService : Service() {
         activeSession.set(false)
         serviceScope?.cancel()
         serviceScope = null
-        relayTunnel?.stop()
-        relayTunnel = null
+        val sseNotified = runCatching { requestHandler?.notifyShutdown("เซิร์ฟเวอร์ปิดการทำงานแล้ว") ?: 0 }.getOrDefault(0)
+        if (sseNotified > 0) {
+            ServerStateRepository.addLog("ส่งสัญญาณแจ้ง Client ($sseNotified เครื่อง) ตัดการเชื่อมต่ออัตโนมัติ")
+            runCatching { Thread.sleep(150L) }
+        }
         cloudSignaling?.stop()
         cloudSignaling = null
+        relayTunnel?.stop()
+        relayTunnel = null
         lanBeacon?.stop()
         lanBeacon = null
         nsdAdvertiser?.stop()
         nsdAdvertiser = null
         httpServer?.stop()
         httpServer = null
+        requestHandler = null
         releaseLocks()
         if (ServerStateRepository.state.value.isRunning) {
             ServerStateRepository.addLog("ปิดเซิร์ฟเวอร์แล้ว")

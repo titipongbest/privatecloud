@@ -594,7 +594,51 @@ class PocketCloudDesktopApp:
         self.pin_var.set(pin)
         self._refresh_saved_list()
         self._show_browser_view()
+        self._start_shutdown_monitor(client, bridge)
         self.load_directory("")
+
+    def _start_shutdown_monitor(
+        self,
+        client: CloudApiClient,
+        bridge: Optional[LocalLoopbackHttpBridge],
+    ) -> None:
+        if getattr(self, "_event_stop", None) is not None:
+            self._event_stop.set()
+        stop_ev = threading.Event()
+        self._event_stop = stop_ev
+
+        if bridge is not None:
+            bridge.set_on_server_shutdown(
+                lambda reason: self.root.after(0, lambda r=reason: self._handle_remote_server_shutdown(r))
+            )
+            return
+
+        def _sse_worker() -> None:
+            while not stop_ev.is_set() and self.api_client is client:
+                try:
+                    got_shutdown = client.listen_server_events(
+                        stop_ev,
+                        lambda reason: self.root.after(0, lambda r=reason: self._handle_remote_server_shutdown(r)),
+                    )
+                    if got_shutdown or stop_ev.is_set():
+                        return
+                    return
+                except Exception:
+                    if stop_ev.wait(4.0):
+                        return
+
+        threading.Thread(target=_sse_worker, daemon=True).start()
+
+    def _handle_remote_server_shutdown(self, reason: str) -> None:
+        if self.api_client is None and self.tunnel_bridge is None:
+            return
+        dev_name = self.server_info.device_name if self.server_info else ""
+        notice = (
+            f"เซิร์ฟเวอร์ {dev_name} ปิดการทำงานแล้ว ระบบตัดการเชื่อมต่ออัตโนมัติ"
+            if dev_name
+            else (reason or "เซิร์ฟเวอร์ปิดการทำงานแล้ว ระบบตัดการเชื่อมต่ออัตโนมัติ")
+        )
+        self.disconnect(remote_notice=notice)
 
     def _on_connect_failed(self, msg: str) -> None:
         self._stop_progress()
@@ -602,7 +646,10 @@ class PocketCloudDesktopApp:
         self.connect_error_var.set(msg)
         self.status_var.set("เชื่อมต่อไม่สำเร็จ")
 
-    def disconnect(self) -> None:
+    def disconnect(self, remote_notice: Optional[str] = None) -> None:
+        ev = getattr(self, "_event_stop", None)
+        if ev is not None:
+            ev.set()
         if self.api_client:
             self.api_client.close()
             self.api_client = None
@@ -614,7 +661,8 @@ class PocketCloudDesktopApp:
         self.current_path = ""
         self._clear_preview()
         self._show_connect_view()
-        self.status_var.set("ตัดการเชื่อมต่อแล้ว")
+        self.connect_error_var.set(remote_notice or "")
+        self.status_var.set(remote_notice or "ตัดการเชื่อมต่อแล้ว")
 
     # ------------------------------------------------------------------
     # File Browser Actions

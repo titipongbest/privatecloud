@@ -1,5 +1,6 @@
 package com.pocketcloud.shared
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -8,7 +9,17 @@ import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.PushbackInputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPOutputStream
+
+@Serializable
+data class ServerEventPayload(
+    val type: String,
+    val message: String = ""
+)
 
 data class CloudHttpRequest(
     val method: String,
@@ -49,6 +60,71 @@ class CloudRequestHandler(
     private val onLog: (String) -> Unit = {},
     private val onBytesTransferred: (Long) -> Unit = {}
 ) {
+    private class SseEventStream(
+        private val onCloseCallback: (SseEventStream) -> Unit
+    ) : InputStream() {
+        private val eofMarker = ByteArray(0)
+        private val keepaliveBytes = ": ping\n\n".toByteArray(StandardCharsets.UTF_8)
+        private val queue = LinkedBlockingQueue<ByteArray>(16)
+        private val closed = AtomicBoolean(false)
+        private var current: ByteArray? = null
+        private var offset = 0
+
+        init {
+            queue.offer(": connected\n\n".toByteArray(StandardCharsets.UTF_8))
+        }
+
+        fun push(bytes: ByteArray) {
+            if (bytes.isEmpty() || closed.get()) return
+            queue.offer(bytes)
+        }
+
+        fun finish() {
+            if (closed.compareAndSet(false, true)) {
+                queue.offer(eofMarker)
+            }
+        }
+
+        override fun close() {
+            finish()
+            onCloseCallback(this)
+        }
+
+        override fun read(): Int {
+            val single = ByteArray(1)
+            val n = read(single, 0, 1)
+            return if (n <= 0) -1 else (single[0].toInt() and 0xFF)
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len <= 0) return 0
+            while (current == null || offset >= current!!.size) {
+                val next = try {
+                    queue.poll(25, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    return -1
+                }
+                if (next == null) {
+                    if (closed.get()) return -1
+                    current = keepaliveBytes
+                    offset = 0
+                    break
+                }
+                if (next === eofMarker) {
+                    queue.offer(eofMarker)
+                    return -1
+                }
+                current = next
+                offset = 0
+            }
+            val chunk = current!!
+            val n = minOf(len, chunk.size - offset)
+            System.arraycopy(chunk, offset, b, off, n)
+            offset += n
+            return n
+        }
+    }
+
     private data class CachedSortedDir(
         val storageId: Int,
         val items: List<CloudItem>,
@@ -58,6 +134,31 @@ class CloudRequestHandler(
     private val sortedDirCache = java.util.concurrent.ConcurrentHashMap<String, CachedSortedDir>()
     private val dirCacheTtlMs = 30_000L
     private val maxDirCacheEntries = 40
+    private val eventSubscribers = CopyOnWriteArrayList<SseEventStream>()
+    private val shutdownNotified = AtomicBoolean(false)
+    @Volatile
+    private var shutdownReason: String = "เซิร์ฟเวอร์ปิดการทำงานแล้ว"
+
+    /**
+     * Broadcasts an authenticated shutdown event to all connected Direct HTTPS / SSE clients
+     * so they disconnect immediately without waiting for network timeouts.
+     */
+    fun notifyShutdown(reason: String = "เซิร์ฟเวอร์ปิดการทำงานแล้ว"): Int {
+        shutdownReason = reason
+        if (!shutdownNotified.compareAndSet(false, true)) return 0
+        val subs = eventSubscribers.toList()
+        if (subs.isEmpty()) return 0
+        val jsonPayload = CloudProtocol.json.encodeToString(
+            ServerEventPayload(type = "server_shutdown", message = reason)
+        )
+        val sseFrame = "event: shutdown\ndata: $jsonPayload\n\n".toByteArray(StandardCharsets.UTF_8)
+        for (sub in subs) {
+            sub.push(sseFrame)
+            sub.finish()
+        }
+        eventSubscribers.clear()
+        return subs.size
+    }
 
     private fun invalidateDirCache(path: String) {
         val clean = path.trim('/')
@@ -250,6 +351,44 @@ class CloudRequestHandler(
                     )
                     onLog("เชื่อมต่อสำเร็จ: ${request.remoteAddress.ifBlank { "client" }}")
                     jsonResponse(200, "OK", CloudProtocol.json.encodeToString(info))
+                }
+
+                effectiveMethod == "GET" && path == "/api/events" -> {
+                    if (shutdownNotified.get()) {
+                        val jsonPayload = CloudProtocol.json.encodeToString(
+                            ServerEventPayload(type = "server_shutdown", message = shutdownReason)
+                        )
+                        val bytes = "event: shutdown\ndata: $jsonPayload\n\n".toByteArray(StandardCharsets.UTF_8)
+                        CloudHttpResponse(
+                            status = 200,
+                            statusText = "OK",
+                            headers = linkedMapOf(
+                                "Content-Type" to "text/event-stream; charset=utf-8",
+                                "Cache-Control" to "no-cache, no-store",
+                                "X-Accel-Buffering" to "no",
+                                "X-Content-Type-Options" to "nosniff"
+                            ),
+                            contentLength = bytes.size.toLong(),
+                            bodyStream = ByteArrayInputStream(bytes),
+                            bytesToSend = bytes.size.toLong()
+                        )
+                    } else {
+                        val stream = SseEventStream { sub -> eventSubscribers.remove(sub) }
+                        eventSubscribers.add(stream)
+                        CloudHttpResponse(
+                            status = 200,
+                            statusText = "OK",
+                            headers = linkedMapOf(
+                                "Content-Type" to "text/event-stream; charset=utf-8",
+                                "Cache-Control" to "no-cache, no-store",
+                                "X-Accel-Buffering" to "no",
+                                "X-Content-Type-Options" to "nosniff"
+                            ),
+                            contentLength = -1L,
+                            bodyStream = stream,
+                            bytesToSend = -1L
+                        )
+                    }
                 }
 
                 effectiveMethod == "GET" && path == "/api/files" -> {

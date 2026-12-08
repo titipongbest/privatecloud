@@ -763,4 +763,72 @@ class CloudServerClientTest {
         assertEquals(listOf("a_folder", "z_folder", "beta.txt", "alpha.txt", "gamma.txt"), listSorted("size_desc"))
         assertEquals(listOf("a_folder", "z_folder", "gamma.txt", "alpha.txt", "beta.txt"), listSorted("size_asc"))
     }
+
+    @Test
+    fun `stopping server pushes shutdown signal to Direct SSE clients and Cloud Tunnel clients`() = runBlocking {
+        // 1. Direct HTTP /api/events SSE shutdown signal
+        val sseReceived = kotlinx.coroutines.CompletableDeferred<String>()
+        val sseThread = Thread {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${baseUrl()}/api/events")
+                    .addHeader(CloudProtocol.HEADER_TOKEN, pin)
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    val reader = resp.body!!.byteStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.startsWith("data:")) {
+                            val payload = line.substringAfter("data:").trim()
+                            if (payload.contains("server_shutdown")) {
+                                sseReceived.complete(payload)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        kotlinx.coroutines.delay(150L)
+        server.stop()
+        val ssePayload = kotlinx.coroutines.withTimeout(3000L) { sseReceived.await() }
+        assertTrue(ssePayload.contains("server_shutdown"))
+        sseThread.join(1000L)
+
+        // 2. Cloud ID E2EE Tunnel server_shutdown signal
+        val hub = InMemoryPubSubHub("shutdown-cloud")
+        val cloudCode = "S9H8U7"
+        val storage = LocalDiskCloudStorage(tempRoot)
+        val tunnelHandler = CloudRequestHandler(
+            storageProvider = { storage },
+            configProvider = { CloudServerConfig("ShutdownHost", pin, true) }
+        )
+        val signalingServer = CloudSignalingServer(
+            cloudCodeProvider = { cloudCode },
+            pinProvider = { pin },
+            deviceNameProvider = { "ShutdownHost" },
+            directUrlsProvider = { emptyList() },
+            handler = tunnelHandler,
+            brokerFactory = { listOf(hub.createClient()) },
+            wanIpProvider = { null }
+        )
+        signalingServer.start()
+        kotlinx.coroutines.delay(150L)
+        val resolved = CloudClientConnector.connect(
+            cloudCode = cloudCode,
+            pin = pin,
+            brokerFactory = { listOf(hub.createClient()) }
+        )
+        val bridge = resolved.bridge
+        assertNotNull(bridge)
+        val tunnelShutdown = kotlinx.coroutines.CompletableDeferred<String>()
+        bridge.setOnServerShutdownListener { reason -> tunnelShutdown.complete(reason) }
+
+        signalingServer.stop()
+        val reason = kotlinx.coroutines.withTimeout(3000L) { tunnelShutdown.await() }
+        assertTrue(reason.isNotBlank())
+        bridge.close()
+    }
 }

@@ -214,13 +214,12 @@ jobs:
           cat <<EOF > release_notes.md
           ## PocketCloud ${TAG}
 
-          ### มีอะไรใหม่ใน ${TAG} (เซ็นลายเซ็นถาวรด้วย Release Keystore ทั้ง 2 แอป)
-          - **เซ็น APK ด้วย Release Keystore ถาวร** ทั้ง `PocketCloud-Client` และ `PocketCloud-Server` เพื่อให้เวอร์ชันถัดไปสามารถอัปเดตติดตั้งทับได้เลยโดยไม่ต้องลบแอปเก่าออก *(หมายเหตุ: หากอัปเกรดจาก v1.6.2 หรือเก่ากว่าที่เซ็นด้วย debug key ให้ถอนการติดตั้งเดิม 1 ครั้งก่อนลง ${TAG} จากนั้นรุ่นถัดไปจะติดตั้งทับได้ตลอดครับ)*
-          - **รวมฟีเจอร์และอัปเดตล่าสุดครบถ้วน**:
-            - เปลี่ยนปุ่ม Multi-Select ด้านบนเป็นปุ่ม **เรียงลำดับ (Sort)** 6 รูปแบบ + ใช้การกดค้างเพื่อเลือกหลายรายการ + เรียงจากฝั่ง Server (`&sort=`) (v1.6.2)
-            - แก้ `[WinError 5] Access is denied` ตอนแก้ไข/บันทึกทับ PDF บน Windows PC Server (v1.6.1)
-            - Windows PC Server `.exe` ครบทุกฟังก์ชันเหมือนมือถือ (v1.6.0)
-            - แคชไฟล์และวิดีโอร่วมกับ BestSpace (v1.5.1) + ความปลอดภัย HTTPS TLS Pinning + Cloud ID E2EE PFS (v1.5.0)
+          ### มีอะไรใหม่ใน ${TAG} (ปิด Server ส่งสัญญาณแจ้ง Client ตัดการเชื่อมต่ออัตโนมัติทันที)
+          - **ระบบแจ้งเตือนตัดการเชื่อมต่ออัตโนมัติเมื่อปิด Server** ครบทั้ง 4 แอป (Android Server / Android Client / Windows PC Server / Windows PC Client):
+            - **ช่องทางเชื่อมต่อตรง (Direct HTTPS / Wi-Fi / LAN)**: เพิ่มสตรีมเหตุการณ์ยืนยันตัวตน `GET /api/events` (SSE over TLS Pinned) เมื่อกดปิด Server จะยิงสัญญาณ `server_shutdown` ไปยัง Client ทุกเครื่องทันทีภายในเสี้ยววินาที
+            - **ช่องทางข้ามอินเทอร์เน็ต (Cloud ID E2EE + PFS)**: Server ส่งเฟรมควบคุม `server_shutdown` ที่เข้ารหัสด้วยกุญแจเซสชัน ECDH PFS ไปยังทุกเซสชันก่อนปิดอุโมงค์
+            - **ฝั่ง Client** จะตัดการเชื่อมต่อทันที ปิดหน้าพรีวิว/สตรีม หยุดการต่อซ้ำเบื้องหลัง และกลับสู่หน้าเชื่อมต่อพร้อมแสดงข้อความแจ้งว่าเซิร์ฟเวอร์ปิดการทำงานแล้ว
+          - **รวมการเซ็นลายเซ็นถาวรด้วย Release Keystore และฟีเจอร์ทั้งหมดจากรุ่นก่อนครบถ้วน**: Release Keystore (v1.6.3), ปุ่ม Sort 6 รูปแบบ + กดค้าง Multi-Select (v1.6.2), แก้ `[WinError 5]` บันทึกทับ PDF (v1.6.1), Windows PC Server `.exe` (v1.6.0), แคชไฟล์ร่วมกับ BestSpace (v1.5.1), HTTPS TLS Pinning + Cloud ID E2EE PFS (v1.5.0)
 
           ### ไฟล์ดาวน์โหลด
           - **PocketCloud-Client-${TAG}.apk** — แอป Client สำหรับมือถือ Android + เชื่อมเข้า BestSpace / แอป Files (Android 8.0+, Release Signed)

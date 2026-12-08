@@ -471,6 +471,71 @@ class PocketCloudPythonServerTest(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_server_shutdown_signals_direct_sse_and_cloud_tunnel_clients(self):
+        from pocketcloud_api import CloudApiClient
+        from pocketcloud_protocol import connect_via_cloud_code
+        import pocketcloud_protocol as client_proto
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = "84920173"
+            cfg = ServerConfig(device_name="ShutdownPC", folder_path=tmp, port=0, access_pin=pin, allow_write=True)
+            storage = LocalDiskCloudStorage(tmp)
+            handler = CloudRequestHandler(storage_provider=lambda: storage, config_provider=lambda: cfg)
+            srv = EmbeddedHttpsServer(port=0, handler=handler, ssl_context=None)
+            port = srv.start()
+            api = CloudApiClient(f"http://127.0.0.1:{port}", pin)
+            sse_reasons = []
+            sse_ev = threading.Event()
+            stop_ev = threading.Event()
+
+            def _listen():
+                api.listen_server_events(stop_ev, lambda r: (sse_reasons.append(r), sse_ev.set()))
+
+            t = threading.Thread(target=_listen, daemon=True)
+            t.start()
+            time.sleep(0.15)
+            srv.stop()
+            self.assertTrue(sse_ev.wait(timeout=3.0), "Direct SSE client did not receive server_shutdown")
+            self.assertTrue(len(sse_reasons) == 1 and bool(sse_reasons[0]))
+            stop_ev.set()
+            api.close()
+
+            # Cloud ID E2EE Tunnel shutdown signal
+            hub = _InMemoryPubSubHub()
+            cloud_code = "SH7799"
+            sig_server = CloudSignalingServer(
+                cloud_code_provider=lambda: cloud_code,
+                pin_provider=lambda: pin,
+                device_name_provider=lambda: "ShutdownPC",
+                direct_urls_provider=lambda: [],
+                handler=handler,
+                broker_factory=lambda: [hub.create_client()],
+                wan_ip_provider=lambda: None,
+            )
+            sig_server.start()
+            time.sleep(0.15)
+
+            orig_connect_broker = client_proto._connect_broker
+
+            def _mock_connect(_url):
+                b = hub.create_client()
+                b.connect()
+                return b
+
+            client_proto._connect_broker = _mock_connect
+            try:
+                resolved = connect_via_cloud_code(cloud_code=cloud_code, pin=pin, broker_urls=["ws://in-memory"])
+                self.assertIsNotNone(resolved.bridge)
+                tunnel_reasons = []
+                tunnel_ev = threading.Event()
+                resolved.bridge.set_on_server_shutdown(lambda r: (tunnel_reasons.append(r), tunnel_ev.set()))
+                sig_server.stop()
+                self.assertTrue(tunnel_ev.wait(timeout=3.0), "Cloud Tunnel client did not receive server_shutdown")
+                self.assertTrue(len(tunnel_reasons) == 1 and bool(tunnel_reasons[0]))
+                resolved.bridge.close()
+            finally:
+                client_proto._connect_broker = orig_connect_broker
+
 
 if __name__ == "__main__":
     unittest.main()

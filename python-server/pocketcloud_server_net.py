@@ -661,6 +661,13 @@ class ServerTunnelSession:
             self._cancelled.clear()
         self.on_dispose()
 
+    def notify_shutdown(self, reason: str = "เซิร์ฟเวอร์ปิดการทำงานแล้ว") -> None:
+        try:
+            ctrl = json.dumps({"type": "server_shutdown", "message": reason}).encode("utf-8")
+            self.tunnel.send(INNER_CONTROL, ctrl)
+        except Exception:
+            pass
+
     def close(self) -> None:
         self.tunnel.close()
 
@@ -888,6 +895,10 @@ class CloudSignalingServer:
         with self._sessions_lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+        if sessions:
+            for s in sessions:
+                s.notify_shutdown("เซิร์ฟเวอร์ปิดการทำงานแล้ว")
+            time.sleep(0.18)
         for s in sessions:
             try:
                 s.close()
@@ -1498,7 +1509,15 @@ class PocketCloudServerController:
 
     def stop(self) -> None:
         self._net_watch_stop.set()
-        for comp in (self._relay, self._signaling, self._beacon, self._mdns, self._https_server):
+        if self._handler is not None:
+            try:
+                notified = self._handler.notify_shutdown("เซิร์ฟเวอร์ปิดการทำงานแล้ว")
+                if notified > 0:
+                    self.log(f"ส่งสัญญาณแจ้ง Client ({notified} เครื่อง) ตัดการเชื่อมต่ออัตโนมัติ")
+                    time.sleep(0.15)
+            except Exception:
+                pass
+        for comp in (self._signaling, self._relay, self._beacon, self._mdns, self._https_server):
             if comp is not None:
                 try:
                     comp.stop()
@@ -1509,6 +1528,7 @@ class PocketCloudServerController:
         self._beacon = None
         self._mdns = None
         self._https_server = None
+        self._handler = None
         was_running = self.state.is_running
         self.state.is_running = False
         self.state.cloud_online = False
