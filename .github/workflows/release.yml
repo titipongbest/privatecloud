@@ -7,16 +7,158 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.2.0). Leave blank to auto-detect from client-app/build.gradle.kts"
+        description: "Release tag (e.g. v1.7.1). Leave blank to auto-detect from updated app version"
         required: false
         default: ""
+      targets:
+        description: "Targets to build: auto (changed since last tag), all, or comma-separated (android-client,android-server,windows-client,windows-server)"
+        required: false
+        default: "auto"
 
 permissions:
   contents: write
 
 jobs:
+  detect-changes:
+    name: Detect Modified Apps & Versions
+    runs-on: ubuntu-latest
+    outputs:
+      build_android_client: ${{ steps.detect.outputs.build_android_client }}
+      build_android_server: ${{ steps.detect.outputs.build_android_server }}
+      build_windows_client: ${{ steps.detect.outputs.build_windows_client }}
+      build_windows_server: ${{ steps.detect.outputs.build_windows_server }}
+      any_built: ${{ steps.detect.outputs.any_built }}
+      android_client_ver: ${{ steps.detect.outputs.android_client_ver }}
+      android_server_ver: ${{ steps.detect.outputs.android_server_ver }}
+      windows_client_ver: ${{ steps.detect.outputs.windows_client_ver }}
+      windows_server_ver: ${{ steps.detect.outputs.windows_server_ver }}
+      release_tag: ${{ steps.detect.outputs.release_tag }}
+      prev_tag: ${{ steps.detect.outputs.prev_tag }}
+    steps:
+      - name: Checkout repository (full history & tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed targets and read per-app versions
+        id: detect
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+
+          ANDROID_CLIENT_VER=$(grep -E 'versionName\s*=' client-app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          ANDROID_SERVER_VER=$(grep -E 'versionName\s*=' server-app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          WINDOWS_CLIENT_VER=$(grep -E '^APP_VERSION\s*=' python-client/pocketcloud_protocol.py | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          WINDOWS_SERVER_VER=$(grep -E '^APP_VERSION\s*=' python-server/pocketcloud_server_core.py | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+
+          CUR_TAG=""
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            CUR_TAG="${GITHUB_REF#refs/tags/}"
+          fi
+
+          if [ -n "$CUR_TAG" ]; then
+            PREV_TAG=$(git tag --sort=-creatordate --merged HEAD | grep -E '^v' | grep -vx "$CUR_TAG" | head -n1 || true)
+          else
+            PREV_TAG=$(git tag --sort=-creatordate | grep -E '^v' | head -n1 || true)
+          fi
+
+          BUILD_ANDROID_CLIENT=false
+          BUILD_ANDROID_SERVER=false
+          BUILD_WINDOWS_CLIENT=false
+          BUILD_WINDOWS_SERVER=false
+
+          TARGETS_MODE=$(echo "${INPUT_TARGETS:-auto}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
+
+          if [ "$TARGETS_MODE" = "all" ]; then
+            BUILD_ANDROID_CLIENT=true
+            BUILD_ANDROID_SERVER=true
+            BUILD_WINDOWS_CLIENT=true
+            BUILD_WINDOWS_SERVER=true
+          elif [ "$TARGETS_MODE" != "auto" ] && [ -n "$TARGETS_MODE" ]; then
+            IFS=',' read -ra LIST <<< "$TARGETS_MODE"
+            for t in "${LIST[@]}"; do
+              case "$t" in
+                android-client) BUILD_ANDROID_CLIENT=true ;;
+                android-server) BUILD_ANDROID_SERVER=true ;;
+                windows-client) BUILD_WINDOWS_CLIENT=true ;;
+                windows-server) BUILD_WINDOWS_SERVER=true ;;
+                *) echo "::error::Unknown target: $t" && exit 1 ;;
+              esac
+            done
+          else
+            CHANGED_FILES=""
+            if [ -n "$PREV_TAG" ]; then
+              CHANGED_FILES=$(git diff --name-only "${PREV_TAG}..HEAD" || true)
+            fi
+            if [ -z "$CHANGED_FILES" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              CHANGED_FILES=$(git diff --name-only HEAD~1..HEAD || true)
+            fi
+
+            echo "=== Previous tag: ${PREV_TAG:-<none>} ==="
+            echo "=== Changed files ==="
+            echo "${CHANGED_FILES:-<none>}"
+
+            if echo "$CHANGED_FILES" | grep -qE '^(client-app/|shared/|build\.gradle\.kts|settings\.gradle\.kts|gradle/)'; then
+              BUILD_ANDROID_CLIENT=true
+            fi
+            if echo "$CHANGED_FILES" | grep -qE '^(server-app/|shared/|build\.gradle\.kts|settings\.gradle\.kts|gradle/)'; then
+              BUILD_ANDROID_SERVER=true
+            fi
+            if echo "$CHANGED_FILES" | grep -qE '^python-client/'; then
+              BUILD_WINDOWS_CLIENT=true
+            fi
+            if echo "$CHANGED_FILES" | grep -qE '^python-server/'; then
+              BUILD_WINDOWS_SERVER=true
+            fi
+          fi
+
+          ANY_BUILT=false
+          if [ "$BUILD_ANDROID_CLIENT" = "true" ] || [ "$BUILD_ANDROID_SERVER" = "true" ] || [ "$BUILD_WINDOWS_CLIENT" = "true" ] || [ "$BUILD_WINDOWS_SERVER" = "true" ]; then
+            ANY_BUILT=true
+          fi
+
+          if [ -n "$INPUT_TAG" ]; then
+            RELEASE_TAG="$INPUT_TAG"
+          elif [ -n "$CUR_TAG" ]; then
+            RELEASE_TAG="$CUR_TAG"
+          elif [ "$BUILD_WINDOWS_CLIENT" = "true" ]; then
+            RELEASE_TAG="v${WINDOWS_CLIENT_VER}"
+          elif [ "$BUILD_WINDOWS_SERVER" = "true" ]; then
+            RELEASE_TAG="v${WINDOWS_SERVER_VER}"
+          elif [ "$BUILD_ANDROID_CLIENT" = "true" ]; then
+            RELEASE_TAG="v${ANDROID_CLIENT_VER}"
+          elif [ "$BUILD_ANDROID_SERVER" = "true" ]; then
+            RELEASE_TAG="v${ANDROID_SERVER_VER}"
+          else
+            RELEASE_TAG="v${ANDROID_CLIENT_VER}"
+          fi
+
+          echo "=== Selective Build Plan (${RELEASE_TAG}) ==="
+          echo "  Android Client (v${ANDROID_CLIENT_VER}): ${BUILD_ANDROID_CLIENT}"
+          echo "  Android Server (v${ANDROID_SERVER_VER}): ${BUILD_ANDROID_SERVER}"
+          echo "  Windows Client (v${WINDOWS_CLIENT_VER}): ${BUILD_WINDOWS_CLIENT}"
+          echo "  Windows Server (v${WINDOWS_SERVER_VER}): ${BUILD_WINDOWS_SERVER}"
+
+          {
+            echo "build_android_client=${BUILD_ANDROID_CLIENT}"
+            echo "build_android_server=${BUILD_ANDROID_SERVER}"
+            echo "build_windows_client=${BUILD_WINDOWS_CLIENT}"
+            echo "build_windows_server=${BUILD_WINDOWS_SERVER}"
+            echo "any_built=${ANY_BUILT}"
+            echo "android_client_ver=${ANDROID_CLIENT_VER}"
+            echo "android_server_ver=${ANDROID_SERVER_VER}"
+            echo "windows_client_ver=${WINDOWS_CLIENT_VER}"
+            echo "windows_server_ver=${WINDOWS_SERVER_VER}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "prev_tag=${PREV_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
   build-android-release:
-    name: Build Signed Android Release APKs
+    name: Build Signed Android Release APK(s)
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.build_android_client == 'true' || needs.detect-changes.outputs.build_android_server == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -55,17 +197,39 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "${RUNNER_TEMP}/pocketcloud-release.jks"
           ls -lh "${RUNNER_TEMP}/pocketcloud-release.jks"
 
-      - name: Assemble Signed Server & Client Release APKs
+      - name: Assemble Modified Android Release APK(s)
         env:
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/pocketcloud-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || vars.ANDROID_KEY_ALIAS || 'pocketcloud' }}
-        run: ./gradlew :server-app:assembleRelease :client-app:assembleRelease --console=plain
+          BUILD_CLIENT: ${{ needs.detect-changes.outputs.build_android_client }}
+          BUILD_SERVER: ${{ needs.detect-changes.outputs.build_android_server }}
+        run: |
+          TASKS=()
+          if [ "$BUILD_SERVER" = "true" ]; then
+            TASKS+=(":server-app:assembleRelease")
+          fi
+          if [ "$BUILD_CLIENT" = "true" ]; then
+            TASKS+=(":client-app:assembleRelease")
+          fi
+          echo "Running Gradle tasks: ${TASKS[*]}"
+          ./gradlew "${TASKS[@]}" --console=plain
 
-      - name: Verify APK Release Signatures
+      - name: Verify APK Release Signatures & Stage Artifacts
+        env:
+          BUILD_CLIENT: ${{ needs.detect-changes.outputs.build_android_client }}
+          BUILD_SERVER: ${{ needs.detect-changes.outputs.build_android_server }}
         run: |
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          for APK in server-app/build/outputs/apk/release/server-app-release.apk client-app/build/outputs/apk/release/client-app-release.apk; do
+          mkdir -p android-release-out
+          APKS=()
+          if [ "$BUILD_SERVER" = "true" ]; then
+            APKS+=("server-app/build/outputs/apk/release/server-app-release.apk")
+          fi
+          if [ "$BUILD_CLIENT" = "true" ]; then
+            APKS+=("client-app/build/outputs/apk/release/client-app-release.apk")
+          fi
+          for APK in "${APKS[@]}"; do
             OUT=$("$APKSIGNER" verify --print-certs "$APK")
             echo "=== $APK ==="
             echo "$OUT"
@@ -73,22 +237,24 @@ jobs:
               echo "::error::$APK is signed with Android Debug certificate instead of release keystore!"
               exit 1
             fi
+            cp "$APK" android-release-out/
           done
+          ls -lh android-release-out/
 
       - name: Clean up decoded keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/pocketcloud-release.jks"
 
-      - name: Upload Android Release APKs
+      - name: Upload Android Release APK(s)
         uses: actions/upload-artifact@v4
         with:
           name: release-android-apks
-          path: |
-            server-app/build/outputs/apk/release/server-app-release.apk
-            client-app/build/outputs/apk/release/client-app-release.apk
+          path: android-release-out/*.apk
 
   build-windows-release:
     name: Build Windows Client (.exe)
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.build_windows_client == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -125,6 +291,8 @@ jobs:
 
   build-windows-server-release:
     name: Build Windows Server (.exe)
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.build_windows_server == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -161,89 +329,118 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-android-release, build-windows-release, build-windows-server-release]
+    needs: [detect-changes, build-android-release, build-windows-release, build-windows-server-release]
+    if: >-
+      always() &&
+      needs.detect-changes.result == 'success' &&
+      (needs.build-android-release.result == 'success' || needs.build-android-release.result == 'skipped') &&
+      (needs.build-windows-release.result == 'success' || needs.build-windows-release.result == 'skipped') &&
+      (needs.build-windows-server-release.result == 'success' || needs.build-windows-server-release.result == 'skipped') &&
+      needs.detect-changes.outputs.any_built == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history & tags)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Download Android Release APKs
+      - name: Download Android Release APK(s)
+        if: needs.detect-changes.outputs.build_android_client == 'true' || needs.detect-changes.outputs.build_android_server == 'true'
         uses: actions/download-artifact@v4
         with:
           name: release-android-apks
           path: dist-assets
 
       - name: Download Windows Client EXE
+        if: needs.detect-changes.outputs.build_windows_client == 'true'
         uses: actions/download-artifact@v4
         with:
           name: release-windows-exe
           path: dist-assets
 
       - name: Download Windows Server EXE
+        if: needs.detect-changes.outputs.build_windows_server == 'true'
         uses: actions/download-artifact@v4
         with:
           name: release-windows-server-exe
           path: dist-assets
 
-      - name: Prepare release files and publish GitHub Release
+      - name: Prepare modified release files and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ needs.detect-changes.outputs.release_tag }}
+          PREV_TAG: ${{ needs.detect-changes.outputs.prev_tag }}
+          BUILD_ANDROID_CLIENT: ${{ needs.detect-changes.outputs.build_android_client }}
+          BUILD_ANDROID_SERVER: ${{ needs.detect-changes.outputs.build_android_server }}
+          BUILD_WINDOWS_CLIENT: ${{ needs.detect-changes.outputs.build_windows_client }}
+          BUILD_WINDOWS_SERVER: ${{ needs.detect-changes.outputs.build_windows_server }}
+          ANDROID_CLIENT_VER: ${{ needs.detect-changes.outputs.android_client_ver }}
+          ANDROID_SERVER_VER: ${{ needs.detect-changes.outputs.android_server_ver }}
+          WINDOWS_CLIENT_VER: ${{ needs.detect-changes.outputs.windows_client_ver }}
+          WINDOWS_SERVER_VER: ${{ needs.detect-changes.outputs.windows_server_ver }}
         run: |
-          if [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          else
-            VER=$(grep -E 'versionName\s*=' client-app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-            TAG="v${VER}"
+          set -euo pipefail
+          mkdir -p release-out
+          FILES_LIST=""
+
+          if [ "$BUILD_WINDOWS_CLIENT" = "true" ]; then
+            WIN_CLIENT_EXE=$(find dist-assets -name "PocketCloudClient.exe" | head -n1)
+            OUT_NAME="PocketCloud-Client-Windows-v${WINDOWS_CLIENT_VER}.exe"
+            cp "$WIN_CLIENT_EXE" "release-out/${OUT_NAME}"
+            FILES_LIST+="- **${OUT_NAME}** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว)"$'\n'
           fi
 
-          mkdir -p release-out
-          SERVER_APK=$(find dist-assets -name "server-app-release.apk" | head -n1)
-          CLIENT_APK=$(find dist-assets -name "client-app-release.apk" | head -n1)
-          WIN_CLIENT_EXE=$(find dist-assets -name "PocketCloudClient.exe" | head -n1)
-          WIN_SERVER_EXE=$(find dist-assets -name "PocketCloudServer.exe" | head -n1)
+          if [ "$BUILD_WINDOWS_SERVER" = "true" ]; then
+            WIN_SERVER_EXE=$(find dist-assets -name "PocketCloudServer.exe" | head -n1)
+            OUT_NAME="PocketCloud-Server-Windows-v${WINDOWS_SERVER_VER}.exe"
+            cp "$WIN_SERVER_EXE" "release-out/${OUT_NAME}"
+            FILES_LIST+="- **${OUT_NAME}** — โปรแกรม Server สำหรับ Windows PC (ไฟล์เดียว)"$'\n'
+          fi
 
-          cp "$SERVER_APK" "release-out/PocketCloud-Server-${TAG}.apk"
-          cp "$CLIENT_APK" "release-out/PocketCloud-Client-${TAG}.apk"
-          cp "$WIN_CLIENT_EXE" "release-out/PocketCloud-Client-Windows-${TAG}.exe"
-          cp "$WIN_SERVER_EXE" "release-out/PocketCloud-Server-Windows-${TAG}.exe"
+          if [ "$BUILD_ANDROID_CLIENT" = "true" ]; then
+            CLIENT_APK=$(find dist-assets -name "client-app-release.apk" | head -n1)
+            OUT_NAME="PocketCloud-Client-v${ANDROID_CLIENT_VER}.apk"
+            cp "$CLIENT_APK" "release-out/${OUT_NAME}"
+            FILES_LIST+="- **${OUT_NAME}** — แอป Client สำหรับมือถือ Android (Android 8.0+, Release Signed)"$'\n'
+          fi
+
+          if [ "$BUILD_ANDROID_SERVER" = "true" ]; then
+            SERVER_APK=$(find dist-assets -name "server-app-release.apk" | head -n1)
+            OUT_NAME="PocketCloud-Server-v${ANDROID_SERVER_VER}.apk"
+            cp "$SERVER_APK" "release-out/${OUT_NAME}"
+            FILES_LIST+="- **${OUT_NAME}** — แอป Server สำหรับมือถือ Android (Android 8.0+, Release Signed)"$'\n'
+          fi
+
           ls -lh release-out/
 
-          cat <<'EOF' | sed "s/__TAG__/${TAG}/g" > release_notes.md
-          ## PocketCloud __TAG__ — By NorthXbar
+          if [ -n "$PREV_TAG" ]; then
+            COMMIT_LOG=$(git log --no-merges --pretty=format:"- %s" "${PREV_TAG}..HEAD" || true)
+          else
+            COMMIT_LOG=$(git log -n 5 --no-merges --pretty=format:"- %s" || true)
+          fi
 
-          ### มีอะไรใหม่ใน __TAG__
-          - **ไดรฟ์จำลองบน Windows File Explorer (Built-in Virtual Drive — ไม่ต้องลงไดรเวอร์เสริม)**:
-            - เมื่อเชื่อมต่อกับ PocketCloud Server (ทั้ง Direct HTTPS/LAN และ Cloud ID E2EE) โปรแกรม **PocketCloud Client (PC)** จะเมาท์คลาวด์ขึ้นเป็นไดรฟ์บน Windows (เช่น `P:\`, เลือกตัวอักษรไดรฟ์ `P:`–`Z:` ได้เอง) ให้เปิดดู คัดลอก ลากวาง สร้างโฟลเดอร์ เปลี่ยนชื่อ ย้าย ลบ และแก้ไขเซฟไฟล์ PDF/Office ผ่าน **File Explorer** ได้ทันที
-            - ทำงานผ่านสะพาน WebDAV เฉพาะเครื่อง (`127.0.0.1` loopback เท่านั้น) ที่ส่งข้อมูลแบบ Streaming บนช่องทางเข้ารหัสเดิมของ PocketCloud และยกเลิกการเมาท์ (`net use /delete`) อัตโนมัติทันทีเมื่อตัดการเชื่อมต่อ เซิร์ฟเวอร์ปิด หรือปิดโปรแกรม
-          - **ปลดล็อกเพดานขนาดไฟล์ Windows WebDAV เป็น 4 GB ในคลิกเดียว**:
-            - เพิ่มปุ่ม **"⚡ ปลดล็อก 4 GB"** ในแถบไดรฟ์จำลอง (พร้อมถามให้อัตโนมัติครั้งแรกหาก Windows ยังติดเพดานเดิม 50 MB)
-            - ขอสิทธิ์ UAC เฉพาะคำสั่งปรับ Registry (`FileSizeLimitInBytes = 0xFFFFFFFF` = 4 GB, `SendReceiveTimeoutInSec = 3600`, `FileAttributesLimitInBytes = 16 MB`) และรีสตาร์ทบริการ `WebClient` ทันทีโดยไม่ต้องรีสตาร์ทเครื่อง
-          - **รวมการแก้ไขและฟีเจอร์ทั้งหมดจากรุ่นก่อนครบถ้วน**: ล้างแคชอัตโนมัติตอนตัดการเชื่อมต่อ + เลขเวอร์ชันตรงกันทุกแพลตฟอร์ม + เครดิต By NorthXbar (v1.6.6), แจ้งปิด Server ตัดการเชื่อมต่อทันที (v1.6.5), เซ็นลายเซ็นถาวร Release Keystore (v1.6.3), ปุ่ม Sort 6 รูปแบบ + กดค้าง Multi-Select (v1.6.2), แก้ `[WinError 5]` บันทึกทับ PDF (v1.6.1), HTTPS TLS Pinning + Cloud ID E2EE PFS (v1.5.0)
+          {
+            echo "## PocketCloud ${TAG} — By NorthXbar"
+            echo ""
+            echo "### รายการเปลี่ยนแปลง"
+            if [ -n "$COMMIT_LOG" ]; then
+              echo "$COMMIT_LOG"
+            else
+              echo "- อัปเดตเวอร์ชัน ${TAG}"
+            fi
+            echo ""
+            echo "### ไฟล์ดาวน์โหลดในรอบนี้ (Build เฉพาะแอปที่มีการแก้ไข)"
+            printf "%s" "$FILES_LIST"
+          } > release_notes.md
 
-          ### ไฟล์ดาวน์โหลด
-          - **PocketCloud-Client-Windows-__TAG__.exe** — โปรแกรม Client สำหรับ Windows Desktop พร้อม Virtual Drive + ปลดล็อก 4 GB (ไฟล์เดียว)
-          - **PocketCloud-Server-Windows-__TAG__.exe** — โปรแกรม Server สำหรับ Windows PC (ไฟล์เดียว)
-          - **PocketCloud-Client-__TAG__.apk** — แอป Client สำหรับมือถือ Android + เชื่อมเข้า BestSpace / แอป Files (Android 8.0+, Release Signed)
-          - **PocketCloud-Server-__TAG__.apk** — แอป Server สำหรับมือถือ Android (Android 8.0+, Release Signed)
-          EOF
+          cat release_notes.md
 
+          ASSETS=(release-out/*)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "PocketCloud ${TAG}" --notes-file release_notes.md
-            gh release upload "$TAG" \
-              "release-out/PocketCloud-Server-${TAG}.apk" \
-              "release-out/PocketCloud-Client-${TAG}.apk" \
-              "release-out/PocketCloud-Client-Windows-${TAG}.exe" \
-              "release-out/PocketCloud-Server-Windows-${TAG}.exe" \
-              --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" \
-              "release-out/PocketCloud-Server-${TAG}.apk" \
-              "release-out/PocketCloud-Client-${TAG}.apk" \
-              "release-out/PocketCloud-Client-Windows-${TAG}.exe" \
-              "release-out/PocketCloud-Server-Windows-${TAG}.exe" \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --title "PocketCloud ${TAG}" \
               --notes-file release_notes.md \
               --latest
