@@ -294,6 +294,73 @@ class CloudApiClient:
             mime_type="inode/directory",
         )
 
+    def open_download_stream(
+        self,
+        relative_path: str,
+        range_header: Optional[str] = None,
+    ) -> requests.Response:
+        extra = {"Range": range_header} if range_header else None
+        return self._session.get(
+            f"{self.base_url}/api/download?path={url_encode(relative_path)}",
+            headers=self._headers(extra),
+            timeout=(self.timeout, 3600.0),
+            stream=True,
+        )
+
+    def head_download(self, relative_path: str) -> requests.Response:
+        return self._session.head(
+            f"{self.base_url}/api/download?path={url_encode(relative_path)}",
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+
+    def upload_stream(
+        self,
+        parent_path: str,
+        file_name: str,
+        data_source,
+        content_length: Optional[int] = None,
+        mime_type: Optional[str] = None,
+    ) -> CloudItem:
+        mime = mime_type or mimetypes.guess_type(file_name)[0] or "application/octet-stream"
+        extra = {"Content-Type": mime}
+        is_sized_source = isinstance(data_source, (bytes, bytearray)) or hasattr(data_source, "read")
+        if is_sized_source and content_length is not None and content_length >= 0:
+            extra["Content-Length"] = str(content_length)
+        resp = self._session.post(
+            f"{self.base_url}/api/upload?path={url_encode(parent_path)}&name={url_encode(file_name)}",
+            headers=self._headers(extra),
+            data=data_source,
+            timeout=(self.timeout, 3600.0),
+        )
+        self._raise_for_error(resp)
+        d = resp.json()
+        return CloudItem(
+            name=d.get("name", file_name),
+            path=d.get("path", f"{parent_path}/{file_name}" if parent_path else file_name),
+            is_directory=bool(d.get("isDirectory", False)),
+            size=int(d.get("size", content_length or 0)),
+            last_modified=int(d.get("lastModified", 0)),
+            mime_type=d.get("mimeType", mime),
+        )
+
+    def rename_item(self, relative_path: str, new_name: str) -> CloudItem:
+        resp = self._session.post(
+            f"{self.base_url}/api/rename?path={url_encode(relative_path)}&name={url_encode(new_name)}",
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        self._raise_for_error(resp)
+        d = resp.json()
+        return CloudItem(
+            name=d.get("name", new_name),
+            path=d.get("path", new_name),
+            is_directory=bool(d.get("isDirectory", False)),
+            size=int(d.get("size", 0)),
+            last_modified=int(d.get("lastModified", 0)),
+            mime_type=d.get("mimeType", "application/octet-stream"),
+        )
+
     def delete_item(self, relative_path: str) -> None:
         resp = self._session.delete(
             f"{self.base_url}/api/file?path={url_encode(relative_path)}",

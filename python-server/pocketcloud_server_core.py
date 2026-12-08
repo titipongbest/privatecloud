@@ -46,7 +46,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.x509.oid import NameOID
 from PIL import Image, ImageOps
 
-APP_VERSION = "1.6.6"
+APP_VERSION = "1.7.0"
 APP_CREDIT = "By NorthXbar"
 PROTOCOL_VERSION = "1.6"
 HEADER_TOKEN = "X-Cloud-Token"

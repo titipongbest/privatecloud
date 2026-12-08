@@ -37,6 +37,13 @@ from pocketcloud_protocol import (
     normalize_cloud_code,
     parse_connection_link,
 )
+from pocketcloud_webdav import (
+    WindowsDriveMounter,
+    apply_windows_4gb_limit,
+    get_windows_webdav_limit_bytes,
+    is_windows_4gb_limit_enabled,
+    list_available_drive_letters,
+)
 
 
 def _saved_servers_path() -> str:
@@ -115,8 +122,8 @@ class PocketCloudDesktopApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(f"PocketCloud Client v{APP_VERSION} — {APP_CREDIT}")
-        self.root.geometry("1040x680")
-        self.root.minsize(820, 560)
+        self.root.geometry("1100x720")
+        self.root.minsize(860, 580)
         self.root.configure(bg="#F8FAFC")
 
         self.api_client: Optional[CloudApiClient] = None
@@ -131,6 +138,11 @@ class PocketCloudDesktopApp:
         self._scan_stop = threading.Event()
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
         self.auto_clear_cache_var = tk.BooleanVar(value=True)
+        self.auto_mount_drive_var = tk.BooleanVar(value=True)
+        avail_letters = list_available_drive_letters()
+        self.drive_letter_var = tk.StringVar(value=avail_letters[0] if avail_letters else "P:")
+        self.drive_mounter = WindowsDriveMounter()
+        self._prompted_4gb_once = False
 
         self._setup_style()
         self._build_ui()
@@ -189,7 +201,14 @@ class PocketCloudDesktopApp:
             text="ล้างแคชเมื่อตัดการเชื่อมต่อ",
             variable=self.auto_clear_cache_var,
         )
-        self.auto_clear_chk.pack(side=tk.RIGHT, padx=(8, 4))
+        self.auto_clear_chk.pack(side=tk.RIGHT, padx=(6, 4))
+
+        self.auto_mount_chk = ttk.Checkbutton(
+            header,
+            text="เมาท์ไดรฟ์อัตโนมัติ",
+            variable=self.auto_mount_drive_var,
+        )
+        self.auto_mount_chk.pack(side=tk.RIGHT, padx=(6, 4))
 
         self.conn_badge = ttk.Label(header, text="ยังไม่เชื่อมต่อ", style="Sub.TLabel")
         self.conn_badge.pack(side=tk.RIGHT, padx=8)
@@ -290,6 +309,51 @@ class PocketCloudDesktopApp:
 
     def _build_browser_view(self) -> None:
         self.browser_frame = ttk.Frame(self.main_container)
+
+        # Virtual Drive Strip (Windows File Explorer Mount + 4 GB Limit)
+        drive_bar = ttk.LabelFrame(
+            self.browser_frame,
+            text="ไดรฟ์จำลองใน File Explorer (Built-in WebDAV สูงสุด 4 GB)",
+            padding=(10, 6),
+        )
+        drive_bar.pack(fill=tk.X, pady=(0, 8))
+
+        ttk.Label(drive_bar, text="ไดรฟ์:").pack(side=tk.LEFT, padx=(0, 4))
+        self.drive_combo = ttk.Combobox(
+            drive_bar,
+            textvariable=self.drive_letter_var,
+            values=list_available_drive_letters(),
+            width=4,
+            state="readonly",
+        )
+        self.drive_combo.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.mount_toggle_btn = ttk.Button(
+            drive_bar,
+            text="เมาท์เป็นไดรฟ์",
+            command=self._toggle_drive_mount,
+        )
+        self.mount_toggle_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.open_drive_btn = ttk.Button(
+            drive_bar,
+            text="📂 เปิดใน File Explorer",
+            style="Accent.TButton",
+            command=self._open_mounted_drive,
+            state=tk.DISABLED,
+        )
+        self.open_drive_btn.pack(side=tk.LEFT, padx=(0, 10))
+
+        self.drive_status_var = tk.StringVar(value="ยังไม่ได้เมาท์ไดรฟ์")
+        ttk.Label(drive_bar, textvariable=self.drive_status_var, style="Sub.TLabel").pack(side=tk.LEFT, padx=(0, 8))
+
+        self.limit_4gb_btn = ttk.Button(
+            drive_bar,
+            text="⚡ ปลดล็อกเพดาน 4 GB",
+            command=self._unlock_4gb_limit_clicked,
+        )
+        self.limit_4gb_btn.pack(side=tk.RIGHT)
+        self._refresh_4gb_limit_button()
 
         # Toolbar
         toolbar = ttk.Frame(self.browser_frame)
@@ -611,7 +675,152 @@ class PocketCloudDesktopApp:
         self._refresh_saved_list()
         self._show_browser_view()
         self._start_shutdown_monitor(client, bridge)
+        self._refresh_drive_letters()
+        self._refresh_4gb_limit_button()
+        if self.auto_mount_drive_var.get():
+            self._mount_drive_async(auto_open_explorer=False)
         self.load_directory("")
+
+    def _refresh_drive_letters(self) -> None:
+        avail = list_available_drive_letters()
+        cur = self.drive_letter_var.get()
+        if self.drive_mounter.is_mounted and self.drive_mounter.mounted_drive:
+            if self.drive_mounter.mounted_drive not in avail:
+                avail.insert(0, self.drive_mounter.mounted_drive)
+            self.drive_letter_var.set(self.drive_mounter.mounted_drive)
+        elif cur not in avail and avail:
+            self.drive_letter_var.set(avail[0])
+        self.drive_combo.configure(values=avail)
+
+    def _refresh_4gb_limit_button(self) -> None:
+        if platform.system() != "Windows":
+            self.limit_4gb_btn.configure(text="WebDAV 4 GB", state=tk.DISABLED)
+            return
+        if is_windows_4gb_limit_enabled():
+            self.limit_4gb_btn.configure(text="✓ เพดาน 4 GB พร้อมใช้", state=tk.DISABLED)
+        else:
+            cur_limit = get_windows_webdav_limit_bytes()
+            cur_label = format_file_size(cur_limit) if cur_limit else "50 MB"
+            self.limit_4gb_btn.configure(text=f"⚡ ปลดล็อก 4 GB (ตอนนี้ {cur_label})", state=tk.NORMAL)
+
+    def _toggle_drive_mount(self) -> None:
+        if self.drive_mounter.is_mounted:
+            self._unmount_drive_async()
+        else:
+            self._mount_drive_async(auto_open_explorer=True)
+
+    def _mount_drive_async(self, auto_open_explorer: bool = False) -> None:
+        client = self.api_client
+        info = self.server_info
+        if not client or not info:
+            return
+        letter = self.drive_letter_var.get().strip() or "P:"
+        self.mount_toggle_btn.configure(state=tk.DISABLED, text="กำลังเมาท์...")
+        self.open_drive_btn.configure(state=tk.DISABLED)
+        self.drive_combo.configure(state=tk.DISABLED)
+        self.drive_status_var.set(f"กำลังเมาท์ไดรฟ์ {letter}\\ ...")
+
+        def _worker() -> None:
+            ok, msg = self.drive_mounter.mount(
+                api_client=client,
+                drive_letter=letter,
+                device_name=info.device_name,
+                allow_write=info.allow_write,
+                on_activity=lambda m: self.root.after(0, lambda text=m: self.status_var.set(text)),
+            )
+
+            def _finish() -> None:
+                if self.api_client is not client:
+                    if ok:
+                        threading.Thread(target=self.drive_mounter.unmount, daemon=True).start()
+                    return
+                self.mount_toggle_btn.configure(state=tk.NORMAL)
+                if ok:
+                    mounted = self.drive_mounter.mounted_drive
+                    self.mount_toggle_btn.configure(text=f"ถอดไดรฟ์ {mounted}")
+                    self.open_drive_btn.configure(state=tk.NORMAL, text=f"📂 เปิดไดรฟ์ {mounted}\\")
+                    self.drive_status_var.set(f"พร้อมใช้งานที่ {mounted}\\ (เปิดใน File Explorer ได้เลย)")
+                    self.status_var.set(msg)
+                    if auto_open_explorer:
+                        self.drive_mounter.open_in_explorer()
+                    self._maybe_offer_4gb_upgrade()
+                else:
+                    self.mount_toggle_btn.configure(text="เมาท์เป็นไดรฟ์")
+                    self.open_drive_btn.configure(state=tk.DISABLED, text="📂 เปิดใน File Explorer")
+                    self.drive_combo.configure(state="readonly")
+                    self.drive_status_var.set(msg)
+                    self.status_var.set(msg)
+
+            self.root.after(0, _finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _maybe_offer_4gb_upgrade(self) -> None:
+        if platform.system() != "Windows" or self._prompted_4gb_once or is_windows_4gb_limit_enabled():
+            return
+        self._prompted_4gb_once = True
+        cur_limit = get_windows_webdav_limit_bytes()
+        cur_label = format_file_size(cur_limit) if cur_limit else "50 MB"
+        ask = messagebox.askyesno(
+            "ขยายเพดานขนาดไฟล์ไดรฟ์เป็น 4 GB",
+            f"Windows จำกัดขนาดไฟล์ผ่านไดรฟ์ WebDAV ไว้เริ่มต้นที่ {cur_label}/ไฟล์\n\n"
+            "ต้องการปลดล็อกเพดานเป็น 4 GB (+ ขยาย Timeout และรีสตาร์ท WebClient อัตโนมัติ) เลยไหมครับ?\n"
+            "(ทำเพียงครั้งเดียว และจะขอสิทธิ์ผู้ดูแลระบบ UAC 1 ครั้ง)",
+            parent=self.root,
+        )
+        if ask:
+            self._unlock_4gb_limit_clicked()
+
+    def _unlock_4gb_limit_clicked(self) -> None:
+        if platform.system() != "Windows":
+            return
+        was_mounted = self.drive_mounter.is_mounted
+        self.limit_4gb_btn.configure(state=tk.DISABLED, text="กำลังตั้งค่า 4 GB...")
+        self.status_var.set("กำลังตั้งค่าเพดานไฟล์ WebDAV เป็น 4 GB (กรุณากดอนุญาต UAC)...")
+
+        def _worker() -> None:
+            if was_mounted:
+                self.drive_mounter.unmount()
+            ok, msg = apply_windows_4gb_limit()
+
+            def _done() -> None:
+                self._refresh_4gb_limit_button()
+                self.status_var.set(msg)
+                if ok:
+                    messagebox.showinfo("ตั้งค่าเพดาน 4 GB สำเร็จ", msg, parent=self.root)
+                    if was_mounted and self.api_client is not None:
+                        self._mount_drive_async(auto_open_explorer=False)
+                else:
+                    messagebox.showwarning("ตั้งค่าเพดาน 4 GB ไม่สำเร็จ", msg, parent=self.root)
+                    if was_mounted and self.api_client is not None:
+                        self._mount_drive_async(auto_open_explorer=False)
+
+            self.root.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _unmount_drive_async(self) -> None:
+        self.mount_toggle_btn.configure(state=tk.DISABLED, text="กำลังถอดไดรฟ์...")
+        self.open_drive_btn.configure(state=tk.DISABLED)
+
+        def _worker() -> None:
+            self.drive_mounter.unmount()
+
+            def _done() -> None:
+                self.mount_toggle_btn.configure(state=tk.NORMAL, text="เมาท์เป็นไดรฟ์")
+                self.open_drive_btn.configure(state=tk.DISABLED, text="📂 เปิดใน File Explorer")
+                self.drive_combo.configure(state="readonly")
+                self._refresh_drive_letters()
+                self.drive_status_var.set("ถอดไดรฟ์แล้ว")
+                self.status_var.set("ถอดไดรฟ์จำลองออกจาก File Explorer แล้ว")
+
+            self.root.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_mounted_drive(self) -> None:
+        if not self.drive_mounter.open_in_explorer():
+            messagebox.showinfo("ยังไม่ได้เมาท์ไดรฟ์", "กรุณากดปุ่ม เมาท์เป็นไดรฟ์ ก่อนครับ", parent=self.root)
 
     def _start_shutdown_monitor(
         self,
@@ -675,14 +884,34 @@ class PocketCloudDesktopApp:
         ev = getattr(self, "_event_stop", None)
         if ev is not None:
             ev.set()
-        if self.api_client:
-            self.api_client.close()
-            self.api_client = None
-        if self.tunnel_bridge:
-            self.tunnel_bridge.close()
-            self.tunnel_bridge = None
-        if self.auto_clear_cache_var.get():
-            threading.Thread(target=self._clear_local_temp_cache, daemon=True).start()
+        old_client = self.api_client
+        old_bridge = self.tunnel_bridge
+        self.api_client = None
+        self.tunnel_bridge = None
+
+        def _cleanup_bg() -> None:
+            try:
+                self.drive_mounter.unmount()
+            except Exception:
+                pass
+            if old_client is not None:
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+            if old_bridge is not None:
+                try:
+                    old_bridge.close()
+                except Exception:
+                    pass
+            if self.auto_clear_cache_var.get():
+                self._clear_local_temp_cache()
+
+        threading.Thread(target=_cleanup_bg, daemon=True).start()
+        self.mount_toggle_btn.configure(state=tk.NORMAL, text="เมาท์เป็นไดรฟ์")
+        self.open_drive_btn.configure(state=tk.DISABLED, text="📂 เปิดใน File Explorer")
+        self.drive_combo.configure(state="readonly")
+        self.drive_status_var.set("ยังไม่ได้เมาท์ไดรฟ์")
         self.server_info = None
         self.all_items.clear()
         self.current_path = ""
@@ -692,9 +921,9 @@ class PocketCloudDesktopApp:
         if remote_notice:
             self.status_var.set(remote_notice)
         elif self.auto_clear_cache_var.get():
-            self.status_var.set("ตัดการเชื่อมต่อและล้างแคชชั่วคราวแล้ว")
+            self.status_var.set("ตัดการเชื่อมต่อ ถอดไดรฟ์ และล้างแคชชั่วคราวแล้ว")
         else:
-            self.status_var.set("ตัดการเชื่อมต่อแล้ว")
+            self.status_var.set("ตัดการเชื่อมต่อและถอดไดรฟ์แล้ว")
 
     # ------------------------------------------------------------------
     # File Browser Actions
@@ -1011,6 +1240,10 @@ class PocketCloudDesktopApp:
         ev = getattr(self, "_event_stop", None)
         if ev is not None:
             ev.set()
+        try:
+            self.drive_mounter.unmount()
+        except Exception:
+            pass
         if self.api_client:
             self.api_client.close()
         if self.tunnel_bridge:

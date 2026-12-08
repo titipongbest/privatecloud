@@ -90,8 +90,26 @@ class _MockPocketCloudHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/download":
             rel = (qs.get("path") or [""])[0]
             full = os.path.join(self.root_dir, rel)
+            if not os.path.isfile(full):
+                self._send_json(404, {"ok": False, "message": "Not found"})
+                return
             with open(full, "rb") as f:
                 data = f.read()
+            range_hdr = self.headers.get("Range")
+            if range_hdr and range_hdr.startswith("bytes="):
+                spec = range_hdr[6:].split(",", 1)[0].strip()
+                s_str, e_str = spec.split("-", 1)
+                start = int(s_str) if s_str else 0
+                end = int(e_str) if e_str else len(data) - 1
+                end = min(end, len(data) - 1)
+                part = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("Content-Length", str(len(part)))
+                self.end_headers()
+                self.wfile.write(part)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
@@ -120,9 +138,25 @@ class _MockPocketCloudHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/upload":
             parent = (qs.get("path") or [""])[0]
             name = (qs.get("name") or [""])[0]
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length)
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                buf = bytearray()
+                while True:
+                    line = self.rfile.readline(8192).strip()
+                    if not line:
+                        continue
+                    sz = int(line.split(b";", 1)[0], 16)
+                    if sz == 0:
+                        self.rfile.readline(8192)
+                        break
+                    buf.extend(self.rfile.read(sz))
+                    self.rfile.readline(8192)
+                body = bytes(buf)
+            else:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
             full = os.path.join(self.root_dir, parent, name) if parent else os.path.join(self.root_dir, name)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, "wb") as f:
                 f.write(body)
             rel = f"{parent}/{name}" if parent else name
@@ -131,8 +165,30 @@ class _MockPocketCloudHandler(http.server.BaseHTTPRequestHandler):
                 {"name": name, "path": rel, "isDirectory": False, "size": len(body), "lastModified": 0, "mimeType": "application/octet-stream"},
             )
             return
+        if parsed.path == "/api/rename":
+            rel = (qs.get("path") or [""])[0]
+            new_name = (qs.get("name") or [""])[0]
+            src_full = os.path.join(self.root_dir, rel)
+            parent = os.path.dirname(rel)
+            dst_rel = f"{parent}/{new_name}" if parent else new_name
+            dst_full = os.path.join(self.root_dir, dst_rel)
+            os.rename(src_full, dst_full)
+            is_dir = os.path.isdir(dst_full)
+            self._send_json(
+                200,
+                {
+                    "name": new_name,
+                    "path": dst_rel,
+                    "isDirectory": is_dir,
+                    "size": 0 if is_dir else os.path.getsize(dst_full),
+                    "lastModified": int(os.path.getmtime(dst_full) * 1000),
+                    "mimeType": "inode/directory" if is_dir else "application/octet-stream",
+                },
+            )
+            return
 
     def do_DELETE(self):
+        import shutil
         parsed = urllib.parse.urlsplit(self.path)
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         if not self._auth_ok():
@@ -144,7 +200,7 @@ class _MockPocketCloudHandler(http.server.BaseHTTPRequestHandler):
             if os.path.isfile(full):
                 os.remove(full)
             elif os.path.isdir(full):
-                os.rmdir(full)
+                shutil.rmtree(full)
             self._send_json(200, {"ok": True, "message": "deleted"})
 
 
@@ -290,6 +346,149 @@ class PocketCloudPythonClientTest(unittest.TestCase):
                     mitm.get_server_info()
                 mitm.close()
             finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_webdav_virtual_drive_full_e2e(self):
+        import http.client
+        import xml.etree.ElementTree as ET
+        import requests
+        from pocketcloud_webdav import (
+            LocalWebDavServer,
+            WindowsDriveMounter,
+            list_available_drive_letters,
+        )
+
+        self.assertTrue(len(list_available_drive_letters()) > 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _MockPocketCloudHandler.root_dir = tmp
+            httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MockPocketCloudHandler)
+            api_port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+
+            client = CloudApiClient(f"http://127.0.0.1:{api_port}", "654321")
+            dav = LocalWebDavServer(client, allow_write=True)
+            dav_port = dav.start()
+            base = f"http://127.0.0.1:{dav_port}"
+
+            try:
+                # 1. OPTIONS
+                r = requests.request("OPTIONS", f"{base}/")
+                self.assertEqual(r.status_code, 200)
+                self.assertIn("2", r.headers.get("DAV", ""))
+                self.assertEqual(r.headers.get("MS-Author-Via"), "DAV")
+
+                # 2. MKCOL (Thai folder name + second folder)
+                thai_dir = urllib.parse.quote("งานเอกสาร")
+                r = requests.request("MKCOL", f"{base}/{thai_dir}")
+                self.assertEqual(r.status_code, 201)
+                r = requests.request("MKCOL", f"{base}/Archive")
+                self.assertEqual(r.status_code, 201)
+
+                # 3. PUT 0-byte create (Explorer style) then overwrite with binary payload
+                payload = bytes((i * 37) % 256 for i in range(150_000))
+                file_url = f"{base}/{thai_dir}/manual.pdf"
+                r = requests.put(file_url, data=b"")
+                self.assertEqual(r.status_code, 201)
+                r = requests.put(file_url, data=payload, headers={"Content-Type": "application/pdf"})
+                self.assertEqual(r.status_code, 204)
+
+                # 4. PUT with Transfer-Encoding: chunked (raw HTTP/1.1)
+                chunk_payload = b"Hello Chunked WebDAV 4GB Stream!"
+                conn = http.client.HTTPConnection("127.0.0.1", dav_port, timeout=10)
+                conn.putrequest("PUT", f"/{thai_dir}/chunked.txt")
+                conn.putheader("Transfer-Encoding", "chunked")
+                conn.putheader("Content-Type", "text/plain")
+                conn.endheaders()
+                conn.send(f"{len(chunk_payload):x}\r\n".encode("ascii") + chunk_payload + b"\r\n0\r\n\r\n")
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 201)
+                conn.close()
+
+                # 5. LOCK -> PROPPATCH -> UNLOCK (Adobe / Office save workflow)
+                r = requests.request("LOCK", file_url)
+                self.assertEqual(r.status_code, 200)
+                lock_tok = r.headers.get("Lock-Token", "")
+                self.assertTrue(lock_tok.startswith("<opaquelocktoken:"))
+                r = requests.request("PROPPATCH", file_url, data=b"<D:propertyupdate xmlns:D='DAV:'/>")
+                self.assertEqual(r.status_code, 207)
+                r = requests.request("UNLOCK", file_url, headers={"Lock-Token": lock_tok})
+                self.assertEqual(r.status_code, 204)
+
+                # 6. PROPFIND Depth 1 on root AND /DavWWWRoot/
+                r = requests.request("PROPFIND", f"{base}/", headers={"Depth": "1"})
+                self.assertEqual(r.status_code, 207)
+                root_xml = ET.fromstring(r.content)
+                hrefs = [el.text for el in root_xml.findall(".//{DAV:}href")]
+                self.assertIn("/", hrefs)
+                self.assertIn(f"/{thai_dir}/", hrefs)
+                self.assertIn("/Archive/", hrefs)
+                quota_els = root_xml.findall(".//{DAV:}quota-available-bytes")
+                self.assertTrue(len(quota_els) >= 1 and int(quota_els[0].text) >= 10_000_000_000)
+
+                r_dav = requests.request("PROPFIND", f"{base}/DavWWWRoot/", headers={"Depth": "0"})
+                self.assertEqual(r_dav.status_code, 207)
+                dav_hrefs = [el.text for el in ET.fromstring(r_dav.content).findall(".//{DAV:}href")]
+                self.assertIn("/DavWWWRoot/", dav_hrefs)
+
+                # 7. HEAD + GET full + GET Range 206
+                r = requests.head(file_url)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(int(r.headers["Content-Length"]), len(payload))
+
+                r = requests.get(file_url)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.content, payload)
+
+                r = requests.get(file_url, headers={"Range": "bytes=100-199"})
+                self.assertEqual(r.status_code, 206)
+                self.assertEqual(r.content, payload[100:200])
+
+                r = requests.get(f"{base}/{thai_dir}/chunked.txt")
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.content, chunk_payload)
+
+                # 8. MOVE (same-folder rename)
+                renamed_url = f"{base}/{thai_dir}/manual_v2.pdf"
+                r = requests.request("MOVE", file_url, headers={"Destination": renamed_url})
+                self.assertEqual(r.status_code, 201)
+                self.assertEqual(requests.get(file_url).status_code, 404)
+                self.assertEqual(requests.get(renamed_url).content, payload)
+
+                # 9. COPY (cross-folder streaming file copy)
+                copied_url = f"{base}/Archive/manual_copy.pdf"
+                r = requests.request("COPY", renamed_url, headers={"Destination": copied_url})
+                self.assertEqual(r.status_code, 201)
+                self.assertEqual(requests.get(copied_url).content, payload)
+
+                # 10. MOVE (cross-folder recursive directory move)
+                moved_dir_url = f"{base}/Archive/{thai_dir}"
+                r = requests.request("MOVE", f"{base}/{thai_dir}", headers={"Destination": moved_dir_url})
+                self.assertEqual(r.status_code, 201)
+                self.assertEqual(requests.get(f"{moved_dir_url}/manual_v2.pdf").content, payload)
+                self.assertEqual(requests.get(f"{moved_dir_url}/chunked.txt").content, chunk_payload)
+                self.assertEqual(requests.request("PROPFIND", f"{base}/{thai_dir}").status_code, 404)
+
+                # 11. DELETE
+                r = requests.delete(copied_url)
+                self.assertEqual(r.status_code, 204)
+                self.assertEqual(requests.get(copied_url).status_code, 404)
+
+                # 12. WindowsDriveMounter non-Windows lifecycle check
+                if sys.platform != "win32":
+                    mounter = WindowsDriveMounter()
+                    ok, _msg = mounter.mount(client, "P:", device_name="PyTestHost", allow_write=True)
+                    self.assertTrue(ok)
+                    self.assertTrue(mounter.is_mounted)
+                    self.assertEqual(mounter.mounted_drive, "P:")
+                    mounter.unmount()
+                    self.assertFalse(mounter.is_mounted)
+            finally:
+                dav.stop()
+                client.close()
                 httpd.shutdown()
                 httpd.server_close()
 

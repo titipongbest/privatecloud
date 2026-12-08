@@ -145,7 +145,7 @@ fun ServerScreen(
     val appVersion = remember(context) {
         runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "1.6.6" }
+        }.getOrNull().orEmpty().ifBlank { "1.7.0" }
     }
 
     Scaffold(

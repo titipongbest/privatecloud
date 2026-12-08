@@ -18,6 +18,7 @@ def run_self_test() -> int:
     )
     import pocketcloud_api  # noqa: F401
     import pocketcloud_gui  # noqa: F401
+    import pocketcloud_webdav  # noqa: F401
 
     key = derive_aes_key("K7M-9P2", "12345678")
     assert len(key) == 32
