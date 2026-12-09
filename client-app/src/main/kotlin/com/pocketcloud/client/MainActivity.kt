@@ -4,17 +4,21 @@ import android.Manifest
 import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -22,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.pocketcloud.client.ui.CacheSettingsDialog
@@ -114,6 +119,16 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(
+                AndroidColor.TRANSPARENT,
+                AndroidColor.TRANSPARENT
+            ),
+            navigationBarStyle = SystemBarStyle.light(
+                AndroidColor.TRANSPARENT,
+                AndroidColor.TRANSPARENT
+            )
+        )
         super.onCreate(savedInstanceState)
 
         val deepLink = intent?.data?.toString()
@@ -126,6 +141,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             PocketCloudClientTheme {
                 val state by viewModel.state.collectAsStateWithLifecycle()
+                val previewItem = state.previewItem
+                val isDarkFullScreenOverlay = state.streamingItem != null ||
+                    (previewItem != null && CloudProtocol.isImageMime(previewItem.mimeType, previewItem.name))
+                SideEffect {
+                    WindowCompat.getInsetsController(window, window.decorView).apply {
+                        isAppearanceLightStatusBars = !isDarkFullScreenOverlay
+                        isAppearanceLightNavigationBars = !isDarkFullScreenOverlay
+                    }
+                }
                 val discoveredServers by viewModel.discoveryManager.servers.collectAsStateWithLifecycle()
                 val isScanning by viewModel.discoveryManager.isScanning.collectAsStateWithLifecycle()
                 val localIp by viewModel.discoveryManager.localIp.collectAsStateWithLifecycle()
