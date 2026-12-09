@@ -492,6 +492,43 @@ class PocketCloudPythonClientTest(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_stale_drive_parser_and_ping_health_check(self):
+        from pocketcloud_webdav import _parse_pocketcloud_net_use_entries
+
+        sample_net_use = """
+Status       Local     Remote                    Network
+-------------------------------------------------------------------------------
+Unavailable  P:        \\\\localhost@54321\\DavWWWRoot   Web Client Network
+OK           Q:        http://localhost:54322/          Web Client Network
+OK           Z:        \\\\192.168.1.10\\MyNAS            Microsoft Windows Network
+Disconnected Y:        \\\\fileserver\\Docs               Microsoft Windows Network
+The command completed successfully.
+"""
+        parsed = _parse_pocketcloud_net_use_entries(sample_net_use)
+        self.assertEqual(
+            parsed,
+            [
+                ("P:", r"\\localhost@54321\DavWWWRoot", 54321),
+                ("Q:", "http://localhost:54322/", 54322),
+            ],
+        )
+
+        # Verify ping() returns True when server is up and False immediately when server drops
+        with tempfile.TemporaryDirectory() as tmp:
+            _MockPocketCloudHandler.root_dir = tmp
+            httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MockPocketCloudHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            client = CloudApiClient(f"http://127.0.0.1:{port}", "654321")
+            try:
+                self.assertTrue(client.ping(timeout=2.0))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+            self.assertFalse(client.ping(timeout=1.5))
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

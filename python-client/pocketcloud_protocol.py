@@ -34,7 +34,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 APP_CREDIT = "By NorthXbar"
 PROTOCOL_VERSION = "1.6"
 HEADER_TOKEN = "X-Cloud-Token"

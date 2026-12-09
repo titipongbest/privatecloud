@@ -11,19 +11,22 @@ PocketCloud Built-in WebDAV Virtual Drive Bridge for Windows File Explorer.
 """
 from __future__ import annotations
 
+import atexit
 import datetime
 import email.utils
 import hashlib
 import http.server
 import os
 import platform
+import re
+import socket
 import subprocess
 import threading
 import time
 import urllib.parse
 import uuid
 import xml.sax.saxutils as saxutils
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from pocketcloud_api import CloudApiClient, CloudApiError, CloudItem
 
@@ -163,6 +166,234 @@ def _set_windows_drive_label(port: int, label: str) -> None:
             winreg.SetValueEx(key, "_LabelFromReg", 0, winreg.REG_SZ, label)
     except Exception:
         pass
+
+
+def _remove_windows_drive_label(port: int) -> None:
+    """Removes the HKCU MountPoints2 friendly label key for a disconnected PocketCloud WebDAV port."""
+    if platform.system() != "Windows" or not port:
+        return
+    try:
+        import winreg  # type: ignore
+
+        parent_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2"
+        key_name = f"##localhost@{port}#DavWWWRoot"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, parent_path, 0, winreg.KEY_ALL_ACCESS) as parent_key:
+            try:
+                winreg.DeleteKey(parent_key, key_name)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _notify_explorer_drive_removed(letter: str) -> None:
+    """Notifies Windows Shell / File Explorer immediately that a mapped drive letter was removed."""
+    if platform.system() != "Windows" or not letter:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        clean = letter.strip().upper().rstrip("\\/")
+        if len(clean) == 1:
+            clean = f"{clean}:"
+        drive_root = f"{clean}\\"
+        SHCNE_DRIVEREMOVED = 0x00000080
+        SHCNF_PATHW = 0x0005
+        SHCNF_FLUSH = 0x1000
+        shell32 = ctypes.windll.shell32
+        shell32.SHChangeNotify.argtypes = [ctypes.c_long, wintypes.UINT, wintypes.LPCWSTR, wintypes.LPCVOID]
+        shell32.SHChangeNotify.restype = None
+        shell32.SHChangeNotify(SHCNE_DRIVEREMOVED, SHCNF_PATHW | SHCNF_FLUSH, drive_root, None)
+    except Exception:
+        pass
+
+
+def _is_drive_letter_present(letter: str) -> bool:
+    if platform.system() != "Windows" or not letter:
+        return False
+    ch = letter.strip().upper()[:1]
+    if not ch or not ("A" <= ch <= "Z"):
+        return False
+    try:
+        import ctypes
+
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        return bool(mask & (1 << (ord(ch) - ord("A"))))
+    except Exception:
+        return os.path.exists(f"{ch}:\\")
+
+
+def _is_local_port_open(port: int, timeout: float = 0.15) -> bool:
+    if port <= 0 or port > 65535:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _force_unmount_windows_drive(
+    letter: str,
+    remote_targets: Optional[List[str]] = None,
+    port: int = 0,
+) -> None:
+    """
+    Aggressively detaches a Windows WebDAV mapped drive using Win32 WNetCancelConnection2W(..., fForce=True)
+    with net use /delete /y fallback, registry cleanup, and SHChangeNotify Explorer refresh so no ghost
+    drive remains stuck in File Explorer even when Explorer holds open handles.
+    """
+    if platform.system() != "Windows":
+        return
+
+    clean = letter.strip().upper().rstrip("\\/")
+    if len(clean) == 1 and clean.isalpha():
+        clean = f"{clean}:"
+
+    # 1. Native Win32 force-cancel (fForce=True succeeds even with open Explorer handles / error 2401)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        mpr = ctypes.windll.mpr
+        mpr.WNetCancelConnection2W.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL]
+        mpr.WNetCancelConnection2W.restype = wintypes.DWORD
+        CONNECT_UPDATE_PROFILE = 0x00000001
+        NO_ERROR = 0
+        ERROR_NOT_CONNECTED = 2250
+
+        rc = mpr.WNetCancelConnection2W(clean, CONNECT_UPDATE_PROFILE, True) if clean else ERROR_NOT_CONNECTED
+        if rc not in (NO_ERROR, ERROR_NOT_CONNECTED):
+            # Retry without profile flag and also cancel by UNC/HTTP remote name
+            mpr.WNetCancelConnection2W(clean, 0, True)
+            for target in (remote_targets or []):
+                if target:
+                    mpr.WNetCancelConnection2W(target, CONNECT_UPDATE_PROFILE, True)
+                    mpr.WNetCancelConnection2W(target, 0, True)
+    except Exception:
+        pass
+
+    # 2. Fallback: net use /delete /y if the drive letter is still registered
+    if clean:
+        for attempt in range(2):
+            if not _is_drive_letter_present(clean):
+                break
+            try:
+                subprocess.run(
+                    ["net", "use", clean, "/delete", "/y"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=_CREATE_NO_WINDOW,
+                    timeout=6,
+                )
+            except Exception:
+                pass
+            if _is_drive_letter_present(clean) and attempt == 0:
+                time.sleep(0.25)
+
+    # 3. Clean up MountPoints2 label and force Explorer UI refresh
+    if port:
+        _remove_windows_drive_label(port)
+    if clean:
+        _notify_explorer_drive_removed(clean)
+
+
+_NET_USE_POCKETCLOUD_RE = re.compile(
+    r"\b([A-Z]:)\s+(\\\\localhost@(\d+)\\DavWWWRoot|https?://(?:localhost|127\.0\.0\.1):(\d+)[^\s]*)",
+    re.IGNORECASE,
+)
+
+
+def _parse_pocketcloud_net_use_entries(net_use_output: str) -> List[Tuple[str, str, int]]:
+    """Parses `net use` output and returns [(drive_letter, remote_target, port)] for localhost WebDAV entries only."""
+    found: List[Tuple[str, str, int]] = []
+    seen: Set[Tuple[str, int]] = set()
+    for line in (net_use_output or "").splitlines():
+        m = _NET_USE_POCKETCLOUD_RE.search(line)
+        if not m:
+            continue
+        letter = m.group(1).upper()
+        remote = m.group(2)
+        port_str = m.group(3) or m.group(4) or "0"
+        try:
+            port = int(port_str)
+        except ValueError:
+            continue
+        if port <= 0 or (letter, port) in seen:
+            continue
+        seen.add((letter, port))
+        found.append((letter, remote, port))
+    return found
+
+
+def cleanup_stale_pocketcloud_drives(exclude_ports: Optional[Set[int]] = None) -> List[str]:
+    """
+    Finds and force-unmounts any orphaned PocketCloud localhost WebDAV drive mappings left behind
+    by an unclean disconnect, network drop, sleep, or app crash — without touching any other drives.
+    """
+    if platform.system() != "Windows":
+        return []
+    active_ports = exclude_ports or set()
+    removed: List[str] = []
+
+    try:
+        proc = subprocess.run(
+            ["net", "use"],
+            capture_output=True,
+            text=True,
+            creationflags=_CREATE_NO_WINDOW,
+            timeout=6,
+        )
+        entries = _parse_pocketcloud_net_use_entries(proc.stdout or "")
+        for letter, remote, port in entries:
+            if port in active_ports:
+                continue
+            if _is_local_port_open(port):
+                continue
+            _force_unmount_windows_drive(letter, [remote], port=port)
+            removed.append(letter)
+    except Exception:
+        pass
+
+    # Sweep dead PocketCloud MountPoints2 registry labels left from crashed sessions
+    try:
+        import winreg  # type: ignore
+
+        mp_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2"
+        dead_keys: List[str] = []
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, mp_path, 0, winreg.KEY_READ) as mp_key:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(mp_key, idx)
+                    idx += 1
+                except OSError:
+                    break
+                m = re.fullmatch(r"##localhost@(\d+)#DavWWWRoot", sub_name, re.IGNORECASE)
+                if not m:
+                    continue
+                port = int(m.group(1))
+                if port in active_ports or _is_local_port_open(port):
+                    continue
+                try:
+                    with winreg.OpenKey(mp_key, sub_name, 0, winreg.KEY_READ) as sk:
+                        lbl, _ = winreg.QueryValueEx(sk, "_LabelFromReg")
+                        if isinstance(lbl, str) and lbl.startswith("PocketCloud"):
+                            dead_keys.append(sub_name)
+                except OSError:
+                    pass
+        if dead_keys:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, mp_path, 0, winreg.KEY_ALL_ACCESS) as mp_key:
+                for sub_name in dead_keys:
+                    try:
+                        winreg.DeleteKey(mp_key, sub_name)
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+    return removed
 
 
 def _ensure_webclient_service_started() -> None:
@@ -930,9 +1161,19 @@ class WindowsDriveMounter:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._mount_generation: int = 0
         self.webdav_server: Optional[LocalWebDavServer] = None
         self.mounted_drive: str = ""
         self.webdav_url: str = ""
+        self._mounted_port: int = 0
+        self._mounted_targets: List[str] = []
+        atexit.register(self._atexit_unmount)
+
+    def _atexit_unmount(self) -> None:
+        try:
+            self.unmount()
+        except Exception:
+            pass
 
     @property
     def is_mounted(self) -> bool:
@@ -947,6 +1188,10 @@ class WindowsDriveMounter:
         on_activity: Optional[Callable[[str], None]] = None,
     ) -> Tuple[bool, str]:
         self.unmount()
+        with self._lock:
+            self._mount_generation += 1
+            my_gen = self._mount_generation
+
         clean_letter = drive_letter.strip().upper().rstrip("\\/")
         if len(clean_letter) == 1 and clean_letter.isalpha():
             clean_letter = f"{clean_letter}:"
@@ -960,26 +1205,31 @@ class WindowsDriveMounter:
 
         if platform.system() != "Windows":
             with self._lock:
+                if self._mount_generation != my_gen:
+                    dav.stop()
+                    return False, "ยกเลิกการเมาท์เนื่องจากตัดการเชื่อมต่อแล้ว"
                 self.webdav_server = dav
                 self.mounted_drive = clean_letter
                 self.webdav_url = url_http
+                self._mounted_port = port
+                self._mounted_targets = [url_unc, url_http]
             return True, f"WebDAV พร้อมใช้งานที่ {url_http} (Linux/macOS mode)"
 
         _ensure_webclient_service_started()
-        # Clean up any stale mapping on the target letter first
-        try:
-            subprocess.run(
-                ["net", "use", clean_letter, "/delete", "/y"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=_CREATE_NO_WINDOW,
-                timeout=5,
-            )
-        except Exception:
-            pass
+        # Sweep any orphaned PocketCloud drives and force-clear target letter first
+        cleanup_stale_pocketcloud_drives(exclude_ports={port})
+        if _is_drive_letter_present(clean_letter):
+            _force_unmount_windows_drive(clean_letter)
+
+        # Abort early if disconnect/unmount was triggered while preparing
+        with self._lock:
+            if self._mount_generation != my_gen:
+                dav.stop()
+                return False, "ยกเลิกการเมาท์เนื่องจากตัดการเชื่อมต่อแล้ว"
 
         last_err = ""
         mounted_ok = False
+        used_target = ""
         for target in (url_unc, url_http):
             try:
                 proc = subprocess.run(
@@ -991,6 +1241,7 @@ class WindowsDriveMounter:
                 )
                 if proc.returncode == 0:
                     mounted_ok = True
+                    used_target = target
                     break
                 last_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             except Exception as exc:
@@ -1000,34 +1251,50 @@ class WindowsDriveMounter:
             dav.stop()
             return False, f"เมาท์ไดรฟ์ {clean_letter} ไม่สำเร็จ ({last_err or 'ตรวจสอบบริการ WebClient บน Windows'})"
 
-        _set_windows_drive_label(port, f"PocketCloud ({device_name})")
+        # Race-condition guard: if unmount() happened while `net use` was running, immediately undo the mount!
         with self._lock:
-            self.webdav_server = dav
-            self.mounted_drive = clean_letter
-            self.webdav_url = url_http
+            if self._mount_generation != my_gen:
+                cancelled = True
+            else:
+                cancelled = False
+                self.webdav_server = dav
+                self.mounted_drive = clean_letter
+                self.webdav_url = url_http
+                self._mounted_port = port
+                self._mounted_targets = [used_target, url_unc, url_http]
+
+        if cancelled:
+            _force_unmount_windows_drive(clean_letter, [used_target, url_unc, url_http], port=port)
+            dav.stop()
+            return False, "ยกเลิกการเมาท์เนื่องจากตัดการเชื่อมต่อแล้ว"
+
+        _set_windows_drive_label(port, f"PocketCloud ({device_name})")
         return True, f"เมาท์ไดรฟ์ {clean_letter}\\ สำเร็จ! จัดการไฟล์ผ่าน File Explorer ได้เลย"
 
     def unmount(self) -> None:
         with self._lock:
+            # Increment generation first so any in-flight mount() will self-cancel and clean up
+            self._mount_generation += 1
             letter = self.mounted_drive
             dav = self.webdav_server
+            port = self._mounted_port
+            targets = list(self._mounted_targets)
             self.mounted_drive = ""
             self.webdav_url = ""
             self.webdav_server = None
+            self._mounted_port = 0
+            self._mounted_targets = []
 
+        # Force-unmount BEFORE stopping LocalWebDavServer so WebClient detaches immediately (<200ms)
         if letter and platform.system() == "Windows":
-            try:
-                subprocess.run(
-                    ["net", "use", letter, "/delete", "/y"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=_CREATE_NO_WINDOW,
-                    timeout=6,
-                )
-            except Exception:
-                pass
+            _force_unmount_windows_drive(letter, targets, port=port)
+
         if dav is not None:
             dav.stop()
+
+        # Sweep any remaining dead localhost WebDAV mappings so no ghost drive ever persists
+        if platform.system() == "Windows":
+            cleanup_stale_pocketcloud_drives()
 
     def open_in_explorer(self) -> bool:
         if not self.mounted_drive:

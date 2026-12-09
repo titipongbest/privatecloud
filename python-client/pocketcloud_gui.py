@@ -40,6 +40,7 @@ from pocketcloud_protocol import (
 from pocketcloud_webdav import (
     WindowsDriveMounter,
     apply_windows_4gb_limit,
+    cleanup_stale_pocketcloud_drives,
     get_windows_webdav_limit_bytes,
     is_windows_4gb_limit_enabled,
     list_available_drive_letters,
@@ -143,10 +144,22 @@ class PocketCloudDesktopApp:
         self.drive_letter_var = tk.StringVar(value=avail_letters[0] if avail_letters else "P:")
         self.drive_mounter = WindowsDriveMounter()
         self._prompted_4gb_once = False
+        self._active_cleanup_thread: Optional[threading.Thread] = None
 
         self._setup_style()
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # Clean up any stale PocketCloud virtual drive left behind from a previous crash or sleep
+        def _startup_sweep() -> None:
+            removed = cleanup_stale_pocketcloud_drives()
+            if removed:
+                try:
+                    self.root.after(0, self._refresh_drive_letters)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_startup_sweep, daemon=True).start()
 
         # Pre-fill last connected server if available
         if self.saved_servers:
@@ -832,6 +845,29 @@ class PocketCloudDesktopApp:
         stop_ev = threading.Event()
         self._event_stop = stop_ev
 
+        # Connection health watchdog (works for BOTH Direct HTTPS/LAN and Cloud ID E2EE):
+        # If the server crashes, Wi-Fi drops, or the tunnel dies without a graceful shutdown signal,
+        # auto-disconnect and force-unmount the virtual drive so no ghost drive stays stuck.
+        def _health_watchdog() -> None:
+            consecutive_failures = 0
+            while not stop_ev.wait(8.0):
+                if self.api_client is not client:
+                    return
+                if client.ping(timeout=5.0):
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                    if consecutive_failures >= 3 and not stop_ev.is_set() and self.api_client is client:
+                        self.root.after(
+                            0,
+                            lambda: self._handle_remote_server_shutdown(
+                                "ขาดการเชื่อมต่อกับเซิร์ฟเวอร์ ระบบตัดการเชื่อมต่อและถอดไดรฟ์จำลองอัตโนมัติ"
+                            ),
+                        )
+                        return
+
+        threading.Thread(target=_health_watchdog, daemon=True).start()
+
         if bridge is not None:
             bridge.set_on_server_shutdown(
                 lambda reason: self.root.after(0, lambda r=reason: self._handle_remote_server_shutdown(r))
@@ -858,11 +894,14 @@ class PocketCloudDesktopApp:
         if self.api_client is None and self.tunnel_bridge is None:
             return
         dev_name = self.server_info.device_name if self.server_info else ""
-        notice = (
-            f"เซิร์ฟเวอร์ {dev_name} ปิดการทำงานแล้ว ระบบตัดการเชื่อมต่ออัตโนมัติ"
-            if dev_name
-            else (reason or "เซิร์ฟเวอร์ปิดการทำงานแล้ว ระบบตัดการเชื่อมต่ออัตโนมัติ")
-        )
+        if reason and "ขาดการเชื่อมต่อ" in reason:
+            notice = reason
+        else:
+            notice = (
+                f"เซิร์ฟเวอร์ {dev_name} ปิดการทำงานแล้ว ระบบตัดการเชื่อมต่ออัตโนมัติ"
+                if dev_name
+                else (reason or "เซิร์ฟเวอร์ปิดการทำงานแล้ว ระบบตัดการเชื่อมต่ออัตโนมัติ")
+            )
         self.disconnect(remote_notice=notice)
 
     def _on_connect_failed(self, msg: str) -> None:
@@ -907,7 +946,9 @@ class PocketCloudDesktopApp:
             if self.auto_clear_cache_var.get():
                 self._clear_local_temp_cache()
 
-        threading.Thread(target=_cleanup_bg, daemon=True).start()
+        cleanup_t = threading.Thread(target=_cleanup_bg, daemon=False)
+        self._active_cleanup_thread = cleanup_t
+        cleanup_t.start()
         self.mount_toggle_btn.configure(state=tk.NORMAL, text="เมาท์เป็นไดรฟ์")
         self.open_drive_btn.configure(state=tk.DISABLED, text="📂 เปิดใน File Explorer")
         self.drive_combo.configure(state="readonly")
@@ -1244,6 +1285,12 @@ class PocketCloudDesktopApp:
             self.drive_mounter.unmount()
         except Exception:
             pass
+        cleanup_t = getattr(self, "_active_cleanup_thread", None)
+        if cleanup_t is not None and cleanup_t.is_alive():
+            try:
+                cleanup_t.join(timeout=5.0)
+            except Exception:
+                pass
         if self.api_client:
             self.api_client.close()
         if self.tunnel_bridge:

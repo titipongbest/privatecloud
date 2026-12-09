@@ -128,6 +128,19 @@ class CloudApiClient:
                 msg = f"เกิดข้อผิดพลาดจากเซิร์ฟเวอร์ (HTTP {resp.status_code})"
         raise CloudApiError(msg, resp.status_code)
 
+    def ping(self, timeout: float = 5.0) -> bool:
+        try:
+            resp = self._session.get(
+                f"{self.base_url}/api/ping",
+                headers=self._headers(),
+                timeout=(min(timeout, self.timeout), timeout),
+            )
+            ok = resp.status_code == 200
+            resp.close()
+            return ok
+        except Exception:
+            return False
+
     def get_server_info(self) -> ServerInfo:
         resp = self._session.get(
             f"{self.base_url}/api/info",
