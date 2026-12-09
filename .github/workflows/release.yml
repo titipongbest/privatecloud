@@ -7,44 +7,38 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.7.1). Leave blank to auto-detect from updated app version"
+        description: "Release tag (e.g. v1.7.2). Leave blank to auto-detect from latest modified app version"
         required: false
         default: ""
-      targets:
-        description: "Targets to build: auto (changed since last tag), all, or comma-separated (android-client,android-server,windows-client,windows-server)"
-        required: false
-        default: "auto"
 
 permissions:
   contents: write
 
 jobs:
-  detect-changes:
-    name: Detect Modified Apps & Versions
+  read-versions:
+    name: Read Per-App Versions & Changes
     runs-on: ubuntu-latest
     outputs:
-      build_android_client: ${{ steps.detect.outputs.build_android_client }}
-      build_android_server: ${{ steps.detect.outputs.build_android_server }}
-      build_windows_client: ${{ steps.detect.outputs.build_windows_client }}
-      build_windows_server: ${{ steps.detect.outputs.build_windows_server }}
-      any_built: ${{ steps.detect.outputs.any_built }}
-      android_client_ver: ${{ steps.detect.outputs.android_client_ver }}
-      android_server_ver: ${{ steps.detect.outputs.android_server_ver }}
-      windows_client_ver: ${{ steps.detect.outputs.windows_client_ver }}
-      windows_server_ver: ${{ steps.detect.outputs.windows_server_ver }}
-      release_tag: ${{ steps.detect.outputs.release_tag }}
-      prev_tag: ${{ steps.detect.outputs.prev_tag }}
+      android_client_ver: ${{ steps.meta.outputs.android_client_ver }}
+      android_server_ver: ${{ steps.meta.outputs.android_server_ver }}
+      windows_client_ver: ${{ steps.meta.outputs.windows_client_ver }}
+      windows_server_ver: ${{ steps.meta.outputs.windows_server_ver }}
+      changed_android_client: ${{ steps.meta.outputs.changed_android_client }}
+      changed_android_server: ${{ steps.meta.outputs.changed_android_server }}
+      changed_windows_client: ${{ steps.meta.outputs.changed_windows_client }}
+      changed_windows_server: ${{ steps.meta.outputs.changed_windows_server }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      prev_tag: ${{ steps.meta.outputs.prev_tag }}
     steps:
       - name: Checkout repository (full history & tags)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Detect changed targets and read per-app versions
-        id: detect
+      - name: Read each app's own version and detect which apps changed
+        id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_TARGETS: ${{ inputs.targets }}
         run: |
           set -euo pipefail
 
@@ -64,101 +58,70 @@ jobs:
             PREV_TAG=$(git tag --sort=-creatordate | grep -E '^v' | head -n1 || true)
           fi
 
-          BUILD_ANDROID_CLIENT=false
-          BUILD_ANDROID_SERVER=false
-          BUILD_WINDOWS_CLIENT=false
-          BUILD_WINDOWS_SERVER=false
-
-          TARGETS_MODE=$(echo "${INPUT_TARGETS:-auto}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
-
-          if [ "$TARGETS_MODE" = "all" ]; then
-            BUILD_ANDROID_CLIENT=true
-            BUILD_ANDROID_SERVER=true
-            BUILD_WINDOWS_CLIENT=true
-            BUILD_WINDOWS_SERVER=true
-          elif [ "$TARGETS_MODE" != "auto" ] && [ -n "$TARGETS_MODE" ]; then
-            IFS=',' read -ra LIST <<< "$TARGETS_MODE"
-            for t in "${LIST[@]}"; do
-              case "$t" in
-                android-client) BUILD_ANDROID_CLIENT=true ;;
-                android-server) BUILD_ANDROID_SERVER=true ;;
-                windows-client) BUILD_WINDOWS_CLIENT=true ;;
-                windows-server) BUILD_WINDOWS_SERVER=true ;;
-                *) echo "::error::Unknown target: $t" && exit 1 ;;
-              esac
-            done
-          else
-            CHANGED_FILES=""
-            if [ -n "$PREV_TAG" ]; then
-              CHANGED_FILES=$(git diff --name-only "${PREV_TAG}..HEAD" || true)
-            fi
-            if [ -z "$CHANGED_FILES" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-              CHANGED_FILES=$(git diff --name-only HEAD~1..HEAD || true)
-            fi
-
-            echo "=== Previous tag: ${PREV_TAG:-<none>} ==="
-            echo "=== Changed files ==="
-            echo "${CHANGED_FILES:-<none>}"
-
-            if echo "$CHANGED_FILES" | grep -qE '^(client-app/|shared/|build\.gradle\.kts|settings\.gradle\.kts|gradle/)'; then
-              BUILD_ANDROID_CLIENT=true
-            fi
-            if echo "$CHANGED_FILES" | grep -qE '^(server-app/|shared/|build\.gradle\.kts|settings\.gradle\.kts|gradle/)'; then
-              BUILD_ANDROID_SERVER=true
-            fi
-            if echo "$CHANGED_FILES" | grep -qE '^python-client/'; then
-              BUILD_WINDOWS_CLIENT=true
-            fi
-            if echo "$CHANGED_FILES" | grep -qE '^python-server/'; then
-              BUILD_WINDOWS_SERVER=true
-            fi
+          CHANGED_FILES=""
+          if [ -n "$PREV_TAG" ]; then
+            CHANGED_FILES=$(git diff --name-only "${PREV_TAG}..HEAD" || true)
+          fi
+          if [ -z "$CHANGED_FILES" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            CHANGED_FILES=$(git diff --name-only HEAD~1..HEAD || true)
           fi
 
-          ANY_BUILT=false
-          if [ "$BUILD_ANDROID_CLIENT" = "true" ] || [ "$BUILD_ANDROID_SERVER" = "true" ] || [ "$BUILD_WINDOWS_CLIENT" = "true" ] || [ "$BUILD_WINDOWS_SERVER" = "true" ]; then
-            ANY_BUILT=true
+          CHANGED_ANDROID_CLIENT=false
+          CHANGED_ANDROID_SERVER=false
+          CHANGED_WINDOWS_CLIENT=false
+          CHANGED_WINDOWS_SERVER=false
+
+          if echo "$CHANGED_FILES" | grep -qE '^(client-app/|shared/|build\.gradle\.kts|settings\.gradle\.kts|gradle/)'; then
+            CHANGED_ANDROID_CLIENT=true
+          fi
+          if echo "$CHANGED_FILES" | grep -qE '^(server-app/|shared/|build\.gradle\.kts|settings\.gradle\.kts|gradle/)'; then
+            CHANGED_ANDROID_SERVER=true
+          fi
+          if echo "$CHANGED_FILES" | grep -qE '^python-client/'; then
+            CHANGED_WINDOWS_CLIENT=true
+          fi
+          if echo "$CHANGED_FILES" | grep -qE '^python-server/'; then
+            CHANGED_WINDOWS_SERVER=true
           fi
 
           if [ -n "$INPUT_TAG" ]; then
             RELEASE_TAG="$INPUT_TAG"
           elif [ -n "$CUR_TAG" ]; then
             RELEASE_TAG="$CUR_TAG"
-          elif [ "$BUILD_WINDOWS_CLIENT" = "true" ]; then
+          elif [ "$CHANGED_WINDOWS_CLIENT" = "true" ]; then
             RELEASE_TAG="v${WINDOWS_CLIENT_VER}"
-          elif [ "$BUILD_WINDOWS_SERVER" = "true" ]; then
+          elif [ "$CHANGED_WINDOWS_SERVER" = "true" ]; then
             RELEASE_TAG="v${WINDOWS_SERVER_VER}"
-          elif [ "$BUILD_ANDROID_CLIENT" = "true" ]; then
+          elif [ "$CHANGED_ANDROID_CLIENT" = "true" ]; then
             RELEASE_TAG="v${ANDROID_CLIENT_VER}"
-          elif [ "$BUILD_ANDROID_SERVER" = "true" ]; then
+          elif [ "$CHANGED_ANDROID_SERVER" = "true" ]; then
             RELEASE_TAG="v${ANDROID_SERVER_VER}"
           else
             RELEASE_TAG="v${ANDROID_CLIENT_VER}"
           fi
 
-          echo "=== Selective Build Plan (${RELEASE_TAG}) ==="
-          echo "  Android Client (v${ANDROID_CLIENT_VER}): ${BUILD_ANDROID_CLIENT}"
-          echo "  Android Server (v${ANDROID_SERVER_VER}): ${BUILD_ANDROID_SERVER}"
-          echo "  Windows Client (v${WINDOWS_CLIENT_VER}): ${BUILD_WINDOWS_CLIENT}"
-          echo "  Windows Server (v${WINDOWS_SERVER_VER}): ${BUILD_WINDOWS_SERVER}"
+          echo "=== Release ${RELEASE_TAG} (Build ALL 4 apps with per-app versions) ==="
+          echo "  Android Client: v${ANDROID_CLIENT_VER} (changed=${CHANGED_ANDROID_CLIENT})"
+          echo "  Android Server: v${ANDROID_SERVER_VER} (changed=${CHANGED_ANDROID_SERVER})"
+          echo "  Windows Client: v${WINDOWS_CLIENT_VER} (changed=${CHANGED_WINDOWS_CLIENT})"
+          echo "  Windows Server: v${WINDOWS_SERVER_VER} (changed=${CHANGED_WINDOWS_SERVER})"
 
           {
-            echo "build_android_client=${BUILD_ANDROID_CLIENT}"
-            echo "build_android_server=${BUILD_ANDROID_SERVER}"
-            echo "build_windows_client=${BUILD_WINDOWS_CLIENT}"
-            echo "build_windows_server=${BUILD_WINDOWS_SERVER}"
-            echo "any_built=${ANY_BUILT}"
             echo "android_client_ver=${ANDROID_CLIENT_VER}"
             echo "android_server_ver=${ANDROID_SERVER_VER}"
             echo "windows_client_ver=${WINDOWS_CLIENT_VER}"
             echo "windows_server_ver=${WINDOWS_SERVER_VER}"
+            echo "changed_android_client=${CHANGED_ANDROID_CLIENT}"
+            echo "changed_android_server=${CHANGED_ANDROID_SERVER}"
+            echo "changed_windows_client=${CHANGED_WINDOWS_CLIENT}"
+            echo "changed_windows_server=${CHANGED_WINDOWS_SERVER}"
             echo "release_tag=${RELEASE_TAG}"
             echo "prev_tag=${PREV_TAG}"
           } >> "$GITHUB_OUTPUT"
 
   build-android-release:
-    name: Build Signed Android Release APK(s)
-    needs: [detect-changes]
-    if: needs.detect-changes.outputs.build_android_client == 'true' || needs.detect-changes.outputs.build_android_server == 'true'
+    name: Build Signed Android Release APKs
+    needs: [read-versions]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -197,39 +160,17 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "${RUNNER_TEMP}/pocketcloud-release.jks"
           ls -lh "${RUNNER_TEMP}/pocketcloud-release.jks"
 
-      - name: Assemble Modified Android Release APK(s)
+      - name: Assemble Signed Server & Client Release APKs
         env:
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/pocketcloud-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || vars.ANDROID_KEY_ALIAS || 'pocketcloud' }}
-          BUILD_CLIENT: ${{ needs.detect-changes.outputs.build_android_client }}
-          BUILD_SERVER: ${{ needs.detect-changes.outputs.build_android_server }}
-        run: |
-          TASKS=()
-          if [ "$BUILD_SERVER" = "true" ]; then
-            TASKS+=(":server-app:assembleRelease")
-          fi
-          if [ "$BUILD_CLIENT" = "true" ]; then
-            TASKS+=(":client-app:assembleRelease")
-          fi
-          echo "Running Gradle tasks: ${TASKS[*]}"
-          ./gradlew "${TASKS[@]}" --console=plain
+        run: ./gradlew :server-app:assembleRelease :client-app:assembleRelease --console=plain
 
-      - name: Verify APK Release Signatures & Stage Artifacts
-        env:
-          BUILD_CLIENT: ${{ needs.detect-changes.outputs.build_android_client }}
-          BUILD_SERVER: ${{ needs.detect-changes.outputs.build_android_server }}
+      - name: Verify APK Release Signatures
         run: |
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          mkdir -p android-release-out
-          APKS=()
-          if [ "$BUILD_SERVER" = "true" ]; then
-            APKS+=("server-app/build/outputs/apk/release/server-app-release.apk")
-          fi
-          if [ "$BUILD_CLIENT" = "true" ]; then
-            APKS+=("client-app/build/outputs/apk/release/client-app-release.apk")
-          fi
-          for APK in "${APKS[@]}"; do
+          for APK in server-app/build/outputs/apk/release/server-app-release.apk client-app/build/outputs/apk/release/client-app-release.apk; do
             OUT=$("$APKSIGNER" verify --print-certs "$APK")
             echo "=== $APK ==="
             echo "$OUT"
@@ -237,24 +178,23 @@ jobs:
               echo "::error::$APK is signed with Android Debug certificate instead of release keystore!"
               exit 1
             fi
-            cp "$APK" android-release-out/
           done
-          ls -lh android-release-out/
 
       - name: Clean up decoded keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/pocketcloud-release.jks"
 
-      - name: Upload Android Release APK(s)
+      - name: Upload Android Release APKs
         uses: actions/upload-artifact@v4
         with:
           name: release-android-apks
-          path: android-release-out/*.apk
+          path: |
+            server-app/build/outputs/apk/release/server-app-release.apk
+            client-app/build/outputs/apk/release/client-app-release.apk
 
   build-windows-release:
     name: Build Windows Client (.exe)
-    needs: [detect-changes]
-    if: needs.detect-changes.outputs.build_windows_client == 'true'
+    needs: [read-versions]
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -291,8 +231,7 @@ jobs:
 
   build-windows-server-release:
     name: Build Windows Server (.exe)
-    needs: [detect-changes]
-    if: needs.detect-changes.outputs.build_windows_server == 'true'
+    needs: [read-versions]
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -329,14 +268,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [detect-changes, build-android-release, build-windows-release, build-windows-server-release]
-    if: >-
-      always() &&
-      needs.detect-changes.result == 'success' &&
-      (needs.build-android-release.result == 'success' || needs.build-android-release.result == 'skipped') &&
-      (needs.build-windows-release.result == 'success' || needs.build-windows-release.result == 'skipped') &&
-      (needs.build-windows-server-release.result == 'success' || needs.build-windows-server-release.result == 'skipped') &&
-      needs.detect-changes.outputs.any_built == 'true'
+    needs: [read-versions, build-android-release, build-windows-release, build-windows-server-release]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (full history & tags)
@@ -344,74 +276,62 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download Android Release APK(s)
-        if: needs.detect-changes.outputs.build_android_client == 'true' || needs.detect-changes.outputs.build_android_server == 'true'
+      - name: Download Android Release APKs
         uses: actions/download-artifact@v4
         with:
           name: release-android-apks
           path: dist-assets
 
       - name: Download Windows Client EXE
-        if: needs.detect-changes.outputs.build_windows_client == 'true'
         uses: actions/download-artifact@v4
         with:
           name: release-windows-exe
           path: dist-assets
 
       - name: Download Windows Server EXE
-        if: needs.detect-changes.outputs.build_windows_server == 'true'
         uses: actions/download-artifact@v4
         with:
           name: release-windows-server-exe
           path: dist-assets
 
-      - name: Prepare modified release files and publish GitHub Release
+      - name: Prepare all 4 release files (per-app versions) and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.detect-changes.outputs.release_tag }}
-          PREV_TAG: ${{ needs.detect-changes.outputs.prev_tag }}
-          BUILD_ANDROID_CLIENT: ${{ needs.detect-changes.outputs.build_android_client }}
-          BUILD_ANDROID_SERVER: ${{ needs.detect-changes.outputs.build_android_server }}
-          BUILD_WINDOWS_CLIENT: ${{ needs.detect-changes.outputs.build_windows_client }}
-          BUILD_WINDOWS_SERVER: ${{ needs.detect-changes.outputs.build_windows_server }}
-          ANDROID_CLIENT_VER: ${{ needs.detect-changes.outputs.android_client_ver }}
-          ANDROID_SERVER_VER: ${{ needs.detect-changes.outputs.android_server_ver }}
-          WINDOWS_CLIENT_VER: ${{ needs.detect-changes.outputs.windows_client_ver }}
-          WINDOWS_SERVER_VER: ${{ needs.detect-changes.outputs.windows_server_ver }}
+          TAG: ${{ needs.read-versions.outputs.release_tag }}
+          PREV_TAG: ${{ needs.read-versions.outputs.prev_tag }}
+          ANDROID_CLIENT_VER: ${{ needs.read-versions.outputs.android_client_ver }}
+          ANDROID_SERVER_VER: ${{ needs.read-versions.outputs.android_server_ver }}
+          WINDOWS_CLIENT_VER: ${{ needs.read-versions.outputs.windows_client_ver }}
+          WINDOWS_SERVER_VER: ${{ needs.read-versions.outputs.windows_server_ver }}
+          CHANGED_ANDROID_CLIENT: ${{ needs.read-versions.outputs.changed_android_client }}
+          CHANGED_ANDROID_SERVER: ${{ needs.read-versions.outputs.changed_android_server }}
+          CHANGED_WINDOWS_CLIENT: ${{ needs.read-versions.outputs.changed_windows_client }}
+          CHANGED_WINDOWS_SERVER: ${{ needs.read-versions.outputs.changed_windows_server }}
         run: |
           set -euo pipefail
           mkdir -p release-out
-          FILES_LIST=""
 
-          if [ "$BUILD_WINDOWS_CLIENT" = "true" ]; then
-            WIN_CLIENT_EXE=$(find dist-assets -name "PocketCloudClient.exe" | head -n1)
-            OUT_NAME="PocketCloud-Client-Windows-v${WINDOWS_CLIENT_VER}.exe"
-            cp "$WIN_CLIENT_EXE" "release-out/${OUT_NAME}"
-            FILES_LIST+="- **${OUT_NAME}** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว)"$'\n'
-          fi
+          SERVER_APK=$(find dist-assets -name "server-app-release.apk" | head -n1)
+          CLIENT_APK=$(find dist-assets -name "client-app-release.apk" | head -n1)
+          WIN_CLIENT_EXE=$(find dist-assets -name "PocketCloudClient.exe" | head -n1)
+          WIN_SERVER_EXE=$(find dist-assets -name "PocketCloudServer.exe" | head -n1)
 
-          if [ "$BUILD_WINDOWS_SERVER" = "true" ]; then
-            WIN_SERVER_EXE=$(find dist-assets -name "PocketCloudServer.exe" | head -n1)
-            OUT_NAME="PocketCloud-Server-Windows-v${WINDOWS_SERVER_VER}.exe"
-            cp "$WIN_SERVER_EXE" "release-out/${OUT_NAME}"
-            FILES_LIST+="- **${OUT_NAME}** — โปรแกรม Server สำหรับ Windows PC (ไฟล์เดียว)"$'\n'
-          fi
+          WIN_CLIENT_OUT="PocketCloud-Client-Windows-v${WINDOWS_CLIENT_VER}.exe"
+          WIN_SERVER_OUT="PocketCloud-Server-Windows-v${WINDOWS_SERVER_VER}.exe"
+          AND_CLIENT_OUT="PocketCloud-Client-v${ANDROID_CLIENT_VER}.apk"
+          AND_SERVER_OUT="PocketCloud-Server-v${ANDROID_SERVER_VER}.apk"
 
-          if [ "$BUILD_ANDROID_CLIENT" = "true" ]; then
-            CLIENT_APK=$(find dist-assets -name "client-app-release.apk" | head -n1)
-            OUT_NAME="PocketCloud-Client-v${ANDROID_CLIENT_VER}.apk"
-            cp "$CLIENT_APK" "release-out/${OUT_NAME}"
-            FILES_LIST+="- **${OUT_NAME}** — แอป Client สำหรับมือถือ Android (Android 8.0+, Release Signed)"$'\n'
-          fi
-
-          if [ "$BUILD_ANDROID_SERVER" = "true" ]; then
-            SERVER_APK=$(find dist-assets -name "server-app-release.apk" | head -n1)
-            OUT_NAME="PocketCloud-Server-v${ANDROID_SERVER_VER}.apk"
-            cp "$SERVER_APK" "release-out/${OUT_NAME}"
-            FILES_LIST+="- **${OUT_NAME}** — แอป Server สำหรับมือถือ Android (Android 8.0+, Release Signed)"$'\n'
-          fi
-
+          cp "$WIN_CLIENT_EXE" "release-out/${WIN_CLIENT_OUT}"
+          cp "$WIN_SERVER_EXE" "release-out/${WIN_SERVER_OUT}"
+          cp "$CLIENT_APK" "release-out/${AND_CLIENT_OUT}"
+          cp "$SERVER_APK" "release-out/${AND_SERVER_OUT}"
           ls -lh release-out/
+
+          badge() {
+            if [ "$1" = "true" ]; then
+              printf " *(อัปเดตใหม่)*"
+            fi
+          }
 
           if [ -n "$PREV_TAG" ]; then
             COMMIT_LOG=$(git log --no-merges --pretty=format:"- %s" "${PREV_TAG}..HEAD" || true)
@@ -429,8 +349,11 @@ jobs:
               echo "- อัปเดตเวอร์ชัน ${TAG}"
             fi
             echo ""
-            echo "### ไฟล์ดาวน์โหลดในรอบนี้ (Build เฉพาะแอปที่มีการแก้ไข)"
-            printf "%s" "$FILES_LIST"
+            echo "### ไฟล์ดาวน์โหลด (เลขเวอร์ชันแยกตามแอปที่มีการแก้ไข)"
+            echo "- **${WIN_CLIENT_OUT}** — โปรแกรม Client สำหรับ Windows Desktop (ไฟล์เดียว)$(badge "$CHANGED_WINDOWS_CLIENT")"
+            echo "- **${WIN_SERVER_OUT}** — โปรแกรม Server สำหรับ Windows PC (ไฟล์เดียว)$(badge "$CHANGED_WINDOWS_SERVER")"
+            echo "- **${AND_CLIENT_OUT}** — แอป Client สำหรับมือถือ Android (Android 8.0+, Release Signed)$(badge "$CHANGED_ANDROID_CLIENT")"
+            echo "- **${AND_SERVER_OUT}** — แอป Server สำหรับมือถือ Android (Android 8.0+, Release Signed)$(badge "$CHANGED_ANDROID_SERVER")"
           } > release_notes.md
 
           cat release_notes.md
