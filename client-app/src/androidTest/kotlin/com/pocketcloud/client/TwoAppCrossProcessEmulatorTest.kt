@@ -19,7 +19,7 @@ import java.util.regex.Pattern
  * Real Two-App Cross-Process E2E Test on Android 14 Emulator:
  * Drives the REAL installed `com.pocketcloud.server` APK and the REAL `com.pocketcloud.client` APK
  * in two completely separate Android processes:
- *  1) Opens Server app -> picks real SAF folder `/Documents/PocketCloudE2E` -> starts ForegroundService
+ *  1) Opens Server app -> picks `/Documents/PocketCloudE2E` in the built-in picker -> starts ForegroundService
  *  2) Reads the real 6-digit PIN & 6-char Cloud ID (XXX-XXX) directly from Server app's screen
  *  3) Opens Client app -> proves Client AUTOMATICALLY DISCOVERS the running Server app!
  *  4) Connects via auto-discovered server + PIN -> proves real SAF file `hello_e2e.txt` is listed!
@@ -78,6 +78,7 @@ class TwoAppCrossProcessEmulatorTest {
         device.executeShellCommand("pm grant $serverPkg android.permission.POST_NOTIFICATIONS")
         device.executeShellCommand("pm grant $serverPkg android.permission.NEARBY_WIFI_DEVICES")
         device.executeShellCommand("pm grant $clientPkg android.permission.NEARBY_WIFI_DEVICES")
+        device.executeShellCommand("appops set $serverPkg MANAGE_EXTERNAL_STORAGE allow")
         device.executeShellCommand("am force-stop $serverPkg")
 
         // 1. Launch REAL PocketCloud Server APK
@@ -89,47 +90,21 @@ class TwoAppCrossProcessEmulatorTest {
             device.wait(Until.hasObject(By.text("PocketCloud Server")), 12_000)
         )
 
-        // 2. Pick real SAF folder /Documents/PocketCloudE2E
+        // 2. Pick /Documents/PocketCloudE2E with the Server app's built-in folder picker
         val pickFolderBtn = device.wait(Until.findObject(By.text("เลือกโฟลเดอร์เพื่อเริ่มใช้งาน")), 5_000)
-            ?: device.findObject(By.text("เลือกโฟลเดอร์ในเครื่อง"))
-        if (pickFolderBtn != null) {
-            Log.i(tag, "Opening Android SAF folder picker...")
-            pickFolderBtn.click()
-            device.wait(Until.hasObject(By.text(Pattern.compile("(?i)use this folder|documents"))), 10_000)
-            Thread.sleep(1000)
+        assertNotNull("Folder button not found", pickFolderBtn)
+        pickFolderBtn!!.click()
 
-            device.findObject(By.text("Documents"))?.let {
-                it.click()
-                Thread.sleep(1200)
-            }
-            device.findObject(By.text("PocketCloudE2E"))?.let {
-                it.click()
-                Thread.sleep(1200)
-            }
-
-            val useFolderBtn = device.wait(
-                Until.findObject(By.text(Pattern.compile("(?i)use this folder"))),
-                6_000
-            )
-            assertNotNull("Could not find 'USE THIS FOLDER' in Android SAF picker", useFolderBtn)
-            useFolderBtn!!.click()
-
-            val allowBtn = device.wait(
-                Until.findObject(By.text(Pattern.compile("(?i)allow"))),
-                6_000
-            )
-            assertNotNull("Could not find 'ALLOW' in Android SAF confirmation", allowBtn)
-            allowBtn!!.click()
-
-            assertTrue(
-                "Did not return to PocketCloud Server after SAF pick",
-                device.wait(Until.hasObject(By.text("PocketCloud Server")), 10_000)
-            )
+        for (label in listOf("Documents", "PocketCloudE2E", "แชร์โฟลเดอร์นี้")) {
+            val node = device.wait(Until.findObject(By.text(label)), 6_000)
+            assertNotNull("Built-in folder picker: '$label' not found", node)
+            node!!.click()
+            Thread.sleep(800)
         }
 
         // 3. Tap "เปิดคลาวด์เซิร์ฟเวอร์"
         val startBtn = device.wait(Until.findObject(By.text("เปิดคลาวด์เซิร์ฟเวอร์")), 8_000)
-        assertNotNull("Start Server button did not appear after SAF folder selection", startBtn)
+        assertNotNull("Start Server button did not appear after folder selection", startBtn)
         startBtn!!.click()
 
         assertTrue(
@@ -197,7 +172,7 @@ class TwoAppCrossProcessEmulatorTest {
 
         // 6. PROOF #2: Client connects to Server and lists real file `hello_e2e.txt` from SAF!
         assertTrue(
-            "Client connected to Server but did not display hello_e2e.txt from shared SAF folder!",
+            "Client connected to Server but did not display hello_e2e.txt from shared folder!",
             device.wait(Until.hasObject(By.text("hello_e2e.txt")), 15_000)
         )
         Log.i(tag, "SUCCESS: Client connected via auto-discovery and listed hello_e2e.txt!")
