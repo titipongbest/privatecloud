@@ -2,6 +2,7 @@ package com.pocketcloud.server
 
 import android.content.Context
 import android.net.Uri
+import java.io.File
 import android.os.Build
 import androidx.documentfile.provider.DocumentFile
 import com.pocketcloud.shared.CloudCrypto
@@ -125,6 +126,23 @@ object ServerStateRepository {
             _state.update { it.copy(folderUri = null, folderName = "") }
             return false
         }
+        if (uri.scheme == "file") {
+            val dir = uri.path?.let { File(it) }
+            if (dir == null || !StorageAccess.hasAllFilesAccess(ctx) || !dir.isDirectory) {
+                _state.update {
+                    it.copy(
+                        folderUri = null,
+                        folderName = "",
+                        errorMessage = "เข้าถึงโฟลเดอร์ไม่ได้ กรุณาอนุญาตการเข้าถึงไฟล์ หรือเลือกโฟลเดอร์ใหม่"
+                    )
+                }
+                return false
+            }
+            _state.update {
+                it.copy(folderUri = uriStr, folderName = dir.path, hasWritePermission = true)
+            }
+            return true
+        }
         val persisted = ctx.contentResolver.persistedUriPermissions.firstOrNull { it.uri == uri }
         val canRead = persisted?.isReadPermission == true
         val canWrite = persisted?.isWritePermission == true
@@ -175,6 +193,23 @@ object ServerStateRepository {
             )
         }
         addLog("เลือกโฟลเดอร์ที่แชร์: $name")
+    }
+
+    fun setSharedDirectory(context: Context, dir: File) {
+        val uriStr = Uri.fromFile(dir).toString()
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FOLDER_URI, uriStr)
+            .apply()
+        _state.update {
+            it.copy(
+                folderUri = uriStr,
+                folderName = dir.path,
+                hasWritePermission = true,
+                errorMessage = null
+            )
+        }
+        addLog("เลือกโฟลเดอร์ที่แชร์: ${dir.path}")
     }
 
     fun updateSettings(

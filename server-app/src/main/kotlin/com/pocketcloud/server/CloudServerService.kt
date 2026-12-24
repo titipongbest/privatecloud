@@ -10,7 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -198,7 +197,7 @@ class CloudServerService : Service() {
         val handler = CloudRequestHandler(
             storageProvider = {
                 val uriStr = ServerStateRepository.state.value.folderUri ?: return@CloudRequestHandler null
-                SafCloudStorage(applicationContext, Uri.parse(uriStr))
+                StorageAccess.open(applicationContext, uriStr)
             },
             configProvider = {
                 val s = ServerStateRepository.state.value
@@ -321,7 +320,7 @@ class CloudServerService : Service() {
             val uriStr = ServerStateRepository.state.value.folderUri
             val itemCount = if (!uriStr.isNullOrBlank()) {
                 runCatching {
-                    SafCloudStorage(applicationContext, Uri.parse(uriStr)).listFiles("")?.size
+                    StorageAccess.open(applicationContext, uriStr).listFiles("")?.size
                 }.getOrNull()
             } else null
 

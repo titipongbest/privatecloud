@@ -89,6 +89,7 @@ import com.pocketcloud.shared.RelayStatus
 fun ServerScreen(
     state: ServerUiState,
     onPickFolder: () -> Unit,
+    onPickSystemFolder: () -> Unit,
     onToggleServer: () -> Unit,
     onSaveSettings: (
         deviceName: String,
@@ -404,9 +405,13 @@ fun ServerScreen(
                             )
                             Text(
                                 text = if (state.folderUri != null) {
-                                    "ได้รับสิทธิ์เข้าถึงโฟลเดอร์ถาวร (SAF)"
+                                    if (state.folderUri.startsWith("file:")) {
+                                        "เข้าถึงไฟล์โดยตรง"
+                                    } else {
+                                        "ได้รับสิทธิ์เข้าถึงโฟลเดอร์ถาวร (SAF)"
+                                    }
                                 } else {
-                                    "แนะนำสร้าง/เลือกโฟลเดอร์ย่อย เช่น Documents/MyCloud หรือ Pictures"
+                                    "เลือกได้ทั้ง Download หรือทั้งที่เก็บข้อมูล"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -423,6 +428,13 @@ fun ServerScreen(
                         Icon(Icons.Rounded.FolderOpen, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(if (state.folderUri != null) "เปลี่ยนโฟลเดอร์ที่แชร์" else "เลือกโฟลเดอร์ในเครื่อง")
+                    }
+                    TextButton(
+                        onClick = onPickSystemFolder,
+                        enabled = !state.isRunning,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("ใช้ตัวเลือกโฟลเดอร์ของ Android")
                     }
                 }
             }
